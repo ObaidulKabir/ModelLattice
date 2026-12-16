@@ -44,6 +44,17 @@
   .back { margin-bottom: 14px; display: inline-block; }
   .kv { display: grid; grid-template-columns: 220px 1fr; gap: 4px 12px; font-size: 13px; margin-bottom: 18px; }
   .kv div:nth-child(odd) { color: #5E6B78; }
+  .form-grid { display: grid; grid-template-columns: 200px 1fr; gap: 8px 14px; font-size: 13px; align-items: center; background: #fff; border: 1px solid var(--rule); border-radius: 8px; padding: 14px 18px; }
+  .form-grid input[type=text], .form-grid input[type=number], .form-grid select { padding: 5px 8px; border: 1px solid var(--rule); border-radius: 4px; font-size: 13px; width: 260px; }
+  .btn { padding: 7px 16px; border: none; background: var(--blue); color: #fff; border-radius: 4px; cursor: pointer; font-size: 13px; }
+  .btn.secondary { background: #fff; color: var(--blue); border: 1px solid var(--blue); }
+  .btn.danger { background: #a33; }
+  .btn.small { padding: 3px 10px; font-size: 12px; }
+  .notice { padding: 10px 14px; border-radius: 6px; margin: 10px 0; font-size: 13px; }
+  .notice.ok { background: #E3F1EF; color: #0f5e5a; }
+  .notice.err { background: #FBECEC; color: #8a2222; }
+  .bar { background: #E6ECF2; border-radius: 4px; height: 8px; width: 140px; display: inline-block; vertical-align: middle; }
+  .bar span { background: var(--teal); display: block; height: 8px; border-radius: 4px; }
   footer { text-align: center; color: #8a97a3; font-size: 12px; padding: 30px 0 40px; }
 </style>
 </head>
@@ -55,11 +66,12 @@
     &nbsp;&nbsp;<a href="/dashboard/offerings">Offerings</a>
     &nbsp;&nbsp;<a href="/dashboard/evidence">Evidence</a>
     &nbsp;&nbsp;<a href="/docs">API docs</a>
+    {% block nav_extra %}{% endblock %}
   </nav>
 </header>
 <main>
 {% block content %}{% endblock %}
 </main>
-<footer>Internal dashboard &middot; ModelLattice {{ build_version }} &middot; data only, no execution</footer>
+<footer>{% block footer %}Internal dashboard &middot; ModelLattice {{ build_version }} &middot; data only, no execution{% endblock %}</footer>
 </body>
 </html>

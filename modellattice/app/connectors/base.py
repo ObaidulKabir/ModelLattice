@@ -55,6 +55,9 @@ class RawOffering:
     intelligence_index: float | None = None  # third-party, D03
     coding_index: float | None = None  # third-party, D04
     agentic_index: float | None = None  # third-party, D06
+    # What the model can PRODUCE (OpenRouter architecture.output_modalities),
+    # e.g. ['text'] or ['audio']. None = no signal. The eval runner needs text.
+    output_modalities: list[str] | None = None
 
 
 @dataclasses.dataclass
@@ -242,6 +245,8 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
             features["tool_calling"] = raw.supports_tool_calling
         if raw.supports_json_schema_output is not None:
             features["json_schema_output"] = raw.supports_json_schema_output
+        if raw.output_modalities:
+            features["output_modalities"] = sorted(raw.output_modalities)
         offering.api_features = features
 
         seen_offering_ids.add(offering.id)

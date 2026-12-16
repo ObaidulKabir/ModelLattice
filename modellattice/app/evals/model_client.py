@@ -36,6 +36,7 @@ class CompletionResult:
     latency_ms: int
     error: str | None = None
     tool_calls: list[dict] | None = None  # [{"name": str, "arguments": dict}] when tools were offered
+    finish_reason: str | None = None  # "stop" | "length" | "tool_calls" ... - "length" = cut off at max_tokens
 
 
 class OpenRouterClient:
@@ -80,11 +81,12 @@ class OpenRouterClient:
         if err:
             err.latency_ms = latency_ms
             return err
-        text = data["choices"][0]["message"]["content"] or ""
+        choice = data["choices"][0]
+        text = choice["message"].get("content") or ""
         usage = data.get("usage") or {}
         return CompletionResult(
             text=text, prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-            latency_ms=latency_ms,
+            latency_ms=latency_ms, finish_reason=choice.get("finish_reason"),
         )
 
     def complete_with_tools(
@@ -112,7 +114,8 @@ class OpenRouterClient:
             err.latency_ms = latency_ms
             return err
 
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        message = choice["message"]
         usage = data.get("usage") or {}
         tool_calls = []
         for call in message.get("tool_calls") or []:
@@ -126,6 +129,7 @@ class OpenRouterClient:
         return CompletionResult(
             text=message.get("content") or "", prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"), latency_ms=latency_ms, tool_calls=tool_calls,
+            finish_reason=choice.get("finish_reason"),
         )
 
 

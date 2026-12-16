@@ -5,11 +5,13 @@ process (scripts/scheduler_daemon.py) - deliberately separate from the
 web process (app.main), so scaling API workers never risks the same
 refresh job firing twice at once.
 
-Does NOT schedule the evaluation runner. Evaluations call real paid
-APIs; running them automatically in the background, unattended, is a
-materially different kind of decision from refreshing a public catalog
-listing, and stays a deliberate, explicit action (scripts/run_eval.py)
-with its own budget caps - never something a timer triggers on its own.
+Also the worker for evaluation JOBS (poll_eval_jobs_job, every minute):
+it runs only jobs a person queued on /admin/evals, plus the scheduled job
+once an admin has turned the schedule on there - it is off by default.
+Evaluations call real paid APIs, so nothing here starts spending on its
+own: every job is capped (per run, per job, and the weekly cap inside
+app/evals/runner.py), credit is checked first, and only one job runs at a
+time. See app/evals/jobs.py.
 """
 import datetime as dt
 import logging
@@ -72,14 +74,48 @@ def refresh_all_job() -> None:
     refresh_relationships_job()
 
 
+def poll_eval_jobs_job() -> None:
+    """Runs evaluation jobs queued on /admin/evals, and enqueues the
+    scheduled one when it's due (off unless an admin enabled it). One job
+    at a time; see app/evals/jobs.py."""
+    from app.evals.jobs import poll_once
+
+    try:
+        job_id = poll_once()
+        if job_id is not None:
+            logger.info("eval job %s finished", job_id)
+    except Exception:
+        logger.exception("eval job poll failed")
+
+
+def recover_interrupted_eval_jobs() -> None:
+    """A redeploy kills the worker mid-job: mark such jobs 'interrupted'
+    so the admin page shows them honestly and offers a re-run."""
+    from app.evals.jobs import mark_interrupted
+
+    db = SessionLocal()
+    try:
+        n = mark_interrupted(db)
+        if n:
+            logger.warning("marked %d eval job(s) interrupted after a restart", n)
+    except Exception:
+        logger.exception("could not recover interrupted eval jobs")
+    finally:
+        db.close()
+
+
 def build_scheduler():
     from apscheduler.schedulers.background import BackgroundScheduler
 
     settings = get_settings()
+    recover_interrupted_eval_jobs()
     scheduler = BackgroundScheduler(timezone="UTC")
     scheduler.add_job(
         refresh_all_job, "interval", hours=settings.connector_refresh_interval_hours,
         id="refresh_all", max_instances=1, coalesce=True,
         next_run_time=dt.datetime.now(dt.timezone.utc) if settings.scheduler_run_immediately_on_start else None,
+    )
+    scheduler.add_job(
+        poll_eval_jobs_job, "interval", seconds=60, id="poll_eval_jobs", max_instances=1, coalesce=True,
     )
     return scheduler

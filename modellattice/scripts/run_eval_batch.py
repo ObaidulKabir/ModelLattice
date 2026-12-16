@@ -21,6 +21,13 @@ Usage:
         --task-profile structured-extraction --version 1 \\
         --max-total-budget-usd 5.00 --limit 50 [--dry-run]
 
+    # Phase 2 priority pass: a named set (app/evals/priority.py) on every
+    # profile of the private v2 banks, 3 repeats per task, one budget.
+    .venv/Scripts/python.exe -m scripts.run_eval_batch \\
+        --priority agent-os --all-profiles --version 2 --repeats 3 \\
+        --judge-provider-model-name google/gemini-3.8-flash \\
+        --max-run-budget-usd 10 --max-total-budget-usd 50 [--dry-run]
+
     .venv/Scripts/python.exe -m scripts.run_eval_batch \\
         --task-profile rag-qa --max-total-budget-usd 5.00 --limit 20 \\
         --judge-provider-model-name "openai/gpt-5"
@@ -41,95 +48,86 @@ call's reported cost).
 """
 import argparse
 import sys
-import uuid
-
-from sqlalchemy import select
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.evals.batch import coverage_count, run_batch, select_targets
-from app.evals.model_client import NoLiveKeyError, UnsupportedProviderError, build_client_for_offering
+from app.evals.jobs import (
+    ALL_PROFILES, JUDGE_PROFILES, JobParamsError, default_client_factory, normalize_params, preview_job, run_eval_job,
+)
+from app.evals.model_client import NoLiveKeyError, UnsupportedProviderError
+from app.evals.priority import PRIORITY_SETS
 from app.evals.runner import get_weekly_spent
-from app.models.catalog import Offering
-
-ALL_PROFILES = ["structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization"]
-JUDGE_PROFILES = {"rag-qa", "summarization"}
-
-
-def _find_offering(db, offering_arg, provider_model_name_arg):
-    if offering_arg:
-        return db.get(Offering, uuid.UUID(offering_arg))
-    return db.execute(select(Offering).where(Offering.provider_model_name == provider_model_name_arg)).scalar_one_or_none()
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run real ModelLattice evaluations across many offerings in one budget-gated batch.")
-    parser.add_argument("--task-profile", required=True, choices=ALL_PROFILES)
+    parser.add_argument("--task-profile", choices=ALL_PROFILES)
+    parser.add_argument("--all-profiles", action="store_true", help="run every profile in turn, sharing one total budget")
     parser.add_argument("--version", type=int, default=1)
+    parser.add_argument("--priority", choices=sorted(PRIORITY_SETS), help="evaluate a named priority set instead of zero-coverage breadth")
+    parser.add_argument("--repeats", type=int, default=1, help="attempts per task (n stays the task count)")
+    parser.add_argument("--max-run-budget-usd", type=float, help="cap per offering per profile (default EVAL_MAX_RUN_BUDGET_USD)")
     parser.add_argument("--max-total-budget-usd", type=float, required=True)
-    parser.add_argument("--limit", type=int, default=50, help="max number of offerings to evaluate this batch")
-    parser.add_argument("--dry-run", action="store_true", help="show what would run; spend nothing")
-    parser.add_argument("--judge-offering", help="Judge's offering UUID (rag-qa/summarization only)")
+    parser.add_argument("--limit", type=int, default=50, help="max offerings per profile (breadth mode)")
+    parser.add_argument("--dry-run", action="store_true", help="show what would run and an estimated cost; spend nothing")
+    parser.add_argument("--judge-offering", help=argparse.SUPPRESS)  # kept for old invocations; use the name
     parser.add_argument("--judge-provider-model-name", help="Judge's provider model name (rag-qa/summarization only)")
     args = parser.parse_args()
 
-    if args.task_profile in JUDGE_PROFILES and not (args.judge_offering or args.judge_provider_model_name):
-        parser.error(f"{args.task_profile!r} is judge-scored: pass --judge-offering or --judge-provider-model-name")
-    if args.task_profile not in JUDGE_PROFILES and (args.judge_offering or args.judge_provider_model_name):
-        parser.error(f"{args.task_profile!r} is not judge-scored: --judge-offering/--judge-provider-model-name do not apply")
+    if bool(args.task_profile) == bool(args.all_profiles):
+        parser.error("pass exactly one of --task-profile or --all-profiles")
+    profiles = ALL_PROFILES if args.all_profiles else [args.task_profile]
+    judge = args.judge_provider_model_name
+    if args.judge_offering and not judge:
+        from app.models.catalog import Offering
+        import uuid
+        with SessionLocal() as s:
+            o = s.get(Offering, uuid.UUID(args.judge_offering))
+            judge = o.provider_model_name if o else None
+    if any(p in JUDGE_PROFILES for p in profiles) and not judge:
+        parser.error("rag-qa/summarization are judge-scored: pass --judge-provider-model-name")
+    if not any(p in JUDGE_PROFILES for p in profiles) and judge:
+        parser.error(f"{args.task_profile!r} is not judge-scored: --judge-provider-model-name does not apply")
 
     settings = get_settings()
+    try:
+        params = normalize_params({
+            "priority_set": args.priority, "profiles": profiles, "version": args.version, "repeats": args.repeats,
+            "judge": judge or "", "limit": args.limit, "max_total_budget_usd": args.max_total_budget_usd,
+            "max_run_budget_usd": args.max_run_budget_usd or settings.eval_max_run_budget_usd,
+        })
+    except JobParamsError as e:
+        parser.error(str(e))
+
     db = SessionLocal()
     try:
         print(f"Weekly eval spend so far: ${get_weekly_spent(db):.2f} of ${settings.eval_weekly_budget_usd:.2f}")
-        before = coverage_count(db, args.task_profile, args.version)
-        print(f"Current coverage for {args.task_profile}@{args.version}: {before} offerings")
-
-        judge_offering = None
-        if args.task_profile in JUDGE_PROFILES:
-            judge_offering = _find_offering(db, args.judge_offering, args.judge_provider_model_name)
-            if judge_offering is None:
-                print("judge offering not found", file=sys.stderr)
-                sys.exit(1)
-            print(f"Judge for this batch: {judge_offering.provider.name} / {judge_offering.provider_model_name}")
-
-        targets = select_targets(
-            db, args.task_profile, args.version, args.limit,
-            exclude_offering_id=judge_offering.id if judge_offering else None,
-        )
-        if not targets:
-            print("No zero-coverage OpenRouter offerings left to evaluate for this profile - nothing to do.")
-            return
-
-        print(f"\nSelected {len(targets)} offering(s), cheapest known price first (candidate cost only - excludes judge cost):")
-        for t in targets:
-            price = f"${t.known_input_price_per_1m_usd:.4f}/1M in" if t.known_input_price_per_1m_usd is not None else "price unknown"
-            print(f"  {t.offering.provider_model_name}  ({price})")
-
+        if judge:
+            print(f"Judge for judge-scored profiles: {judge}")
         if args.dry_run:
+            for p in preview_job(db, params):
+                print(f"\n== {p.profile}@{params['version']}")
+                if p.bank_error:
+                    print(f"  {p.bank_error}")
+                    continue
+                for name, reason in p.skipped:
+                    print(f"  skip {name}: {reason}")
+                for name in p.targets:
+                    print(f"  run  {name}")
+                est = f"${p.est_cost_usd:.4f}" if p.est_cost_usd is not None else "unknown (missing pricing)"
+                print(f"  {p.attempts} attempts, estimated cost {est} (excludes reasoning tokens)")
             print("\n--dry-run: no evaluations were run, no budget was spent.")
             return
 
-        def _client_factory(offering):
+        def _factory(offering):
             try:
-                return build_client_for_offering(offering.provider.name, offering.provider_model_name)
+                return default_client_factory(offering)
             except (NoLiveKeyError, UnsupportedProviderError) as e:
                 print(f"\nRefusing to run: {e}", file=sys.stderr)
                 sys.exit(2)
 
-        judge_client = _client_factory(judge_offering) if judge_offering else None
-
-        report = run_batch(
-            db, targets, args.task_profile, args.version, args.max_total_budget_usd, _client_factory,
-            judge_client=judge_client, judge_offering=judge_offering,
-        )
-
-        for name, r in report.evaluated:
-            print(f"  {name}: n_tasks={r.n_tasks} mean_score={r.mean_score:.3f} spent=${r.spent_usd:.4f}")
-
-        print(f"\nEvaluated: {len(report.evaluated)}   Skipped (budget): {len(report.skipped_budget)}")
-        print(f"Total spent this batch: ${report.total_spent_usd:.4f} of ${args.max_total_budget_usd:.2f}")
-        print(f"Coverage for {args.task_profile}@{args.version}: {report.coverage_before} -> {report.coverage_after}")
+        summary = run_eval_job(db, params, _factory, log=print)
+        print(f"\nTotal spent: ${summary['total_spent_usd']:.4f} of ${params['max_total_budget_usd']:.2f}")
     finally:
         db.close()
 

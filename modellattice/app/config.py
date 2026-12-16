@@ -25,10 +25,15 @@ class Settings(BaseSettings):
     # against OpenRouter-hosted offerings.
     openrouter_api_key: str | None = None
 
-    # Periodic refresh (app/scheduler.py). Deliberately does NOT include
-    # the evaluation runner: that spends real money per call and stays a
-    # deliberate, explicit action (scripts/run_eval.py), never an
-    # automatic background one.
+    # Admin pages (/admin/evals): one shared password. Unset = the admin
+    # surface returns 404 everywhere (app/admin_auth.py). Set it yourself in
+    # the deployment's environment; never commit it.
+    admin_password: str | None = None
+
+    # Periodic refresh (app/scheduler.py). The same service also runs
+    # evaluation JOBS - but only ones an admin queued on /admin/evals, or
+    # the schedule after an admin enabled it there (off by default).
+    # Nothing spends money unless a person asked for it.
     connector_refresh_interval_hours: float = 6.0
     scheduler_run_immediately_on_start: bool = True
 

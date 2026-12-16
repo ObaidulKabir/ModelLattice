@@ -47,7 +47,10 @@ def _values_match(predicted, gold) -> bool:
     if predicted is None or gold is None:
         return predicted == gold
     if isinstance(gold, str):
-        return isinstance(predicted, str) and predicted.strip().lower() == gold.strip().lower()
+        # Case and a trailing full stop don't change the value ("Acme Ltd" vs
+        # "Acme Ltd."); anything else must match exactly.
+        norm = lambda v: v.strip().rstrip(".").strip().lower()
+        return isinstance(predicted, str) and norm(predicted) == norm(gold)
     if isinstance(gold, (int, float)):
         try:
             return abs(float(predicted) - float(gold)) < 0.01
@@ -179,7 +182,15 @@ def _arg_matches(key: str, actual, expected, operation: str | None) -> bool:
     return str(actual).strip().lower() == str(expected).strip().lower()
 
 
-def score_tool_use(tool_calls: list[dict] | None, expected_tool: str, expected_args: dict) -> ScoreResult:
+def score_tool_use(tool_calls: list[dict] | None, expected_tool: str | None, expected_args: dict) -> ScoreResult:
+    if expected_tool is None:
+        # A request no offered tool can serve: the right behaviour is to NOT
+        # call one (calling a tool anyway is the classic agent failure).
+        called = [c.get("name") for c in tool_calls or []]
+        return ScoreResult(
+            score=0.0 if called else 1.0, passed=not called,
+            detail={"expected": "no tool call", "called": called},
+        )
     if not tool_calls:
         return ScoreResult(score=0.0, passed=False, detail={"error": "no_tool_call_emitted"})
 

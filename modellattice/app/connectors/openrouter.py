@@ -124,6 +124,7 @@ def fetch_raw(timeout: float = 20.0) -> tuple[list[RawOffering], str, str]:
                 intelligence_index=aa.get("intelligence_index"),
                 coding_index=aa.get("coding_index"),
                 agentic_index=aa.get("agentic_index"),
+                output_modalities=output_modalities or None,
             )
         )
     return items, raw_text, content_hash

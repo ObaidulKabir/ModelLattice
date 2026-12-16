@@ -9,6 +9,7 @@ new evidence type or relationship kind should not require a migration.
 """
 from app.models.catalog import Deployment, Model, Offering, Provider
 from app.models.decision import Policy, RecommendationLog, TaskProfile
+from app.models.eval_job import EvalJob, EvalSchedule
 from app.models.evaluation import EvalResult, EvalRun
 from app.models.feedback import FeedbackEvent
 from app.models.measurement import AttributeDefinition, EvidenceSource, Measurement
@@ -30,5 +31,7 @@ __all__ = [
     "RecommendationLog",
     "EvalRun",
     "EvalResult",
+    "EvalJob",
+    "EvalSchedule",
     "FeedbackEvent",
 ]

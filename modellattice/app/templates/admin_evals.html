@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}Evaluations admin{% endblock %}
+{% block nav_extra %}&nbsp;&nbsp;<a href="/admin/evals" style="color:#fff;">Admin: evaluations</a>{% endblock %}
+{% macro param_fields(p, prefix="") %}
+  <label>Priority set</label>
+  <select name="priority_set">
+    {% for s in priority_sets %}<option value="{{ s }}" {% if p.priority_set == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
+  </select>
+  <label>Only these models</label>
+  <span>{% for m in priority_members %}
+    <label style="margin-right:12px;white-space:nowrap;"><input type="checkbox" name="offerings" value="{{ m }}" {% if m in (p.offerings or []) %}checked{% endif %}> <span class="mono">{{ m }}</span></label>
+  {% endfor %}<span class="muted">(none ticked = the whole set)</span></span>
+  <label>Task profiles</label>
+  <span>{% for pr in profiles %}
+    <label style="margin-right:12px;white-space:nowrap;"><input type="checkbox" name="profiles" value="{{ pr }}" {% if pr in (p.profiles or []) %}checked{% endif %}> {{ pr }}{% if pr in judge_profiles %} <span class="muted">(judge)</span>{% endif %}</label>
+  {% endfor %}</span>
+  <label>Bank version</label><input type="number" name="version" min="1" value="{{ p.version }}">
+  <label>Repeats per task</label><input type="number" name="repeats" min="1" max="5" value="{{ p.repeats }}">
+  <label>Judge model</label><input type="text" name="judge" value="{{ p.judge or '' }}">
+  <label>Max per run (USD)</label><input type="number" step="0.01" name="max_run_budget_usd" value="{{ p.max_run_budget_usd }}">
+  <label>Max total (USD)</label><input type="number" step="0.01" name="max_total_budget_usd" value="{{ p.max_total_budget_usd }}">
+{% endmacro %}
+{% block content %}
+{% if running %}<meta http-equiv="refresh" content="20">{% endif %}
+<div style="display:flex;justify-content:space-between;align-items:baseline;">
+  <h1>Evaluations</h1>
+  <form method="post" action="/admin/logout"><button class="btn secondary small" type="submit">Sign out</button></form>
+</div>
+<div class="sub">Jobs are run by the scheduler service, never by this page. Weekly cap and per-run caps apply to every job.</div>
+{% if msg %}<div class="notice ok">{{ msg }}</div>{% endif %}
+{% if err %}<div class="notice err">{{ err }}</div>{% endif %}
+
+<div class="cards">
+  <div class="card"><span class="num">{% if credit and credit.limit_remaining is not none %}${{ "%.2f"|format(credit.limit_remaining) }}{% elif credit %}no limit{% else %}?{% endif %}</span><span class="label">OpenRouter credit left</span></div>
+  <div class="card"><span class="num">${{ "%.2f"|format(weekly_spent) }}</span><span class="label">Spent this week (cap ${{ "%.0f"|format(weekly_cap) }})</span></div>
+  <div class="card"><span class="num">{% if schedule.enabled %}ON{% else %}OFF{% endif %}</span><span class="label">Schedule{% if next_run %} &middot; next {{ next_run.strftime("%Y-%m-%d %H:%M") }} UTC{% endif %}</span></div>
+  <div class="card"><span class="num">{% if running %}{{ running.attempts_done }}{% if running.attempts_estimate %}/{{ running.attempts_estimate }}{% endif %}{% else %}idle{% endif %}</span><span class="label">{% if running %}Running job {{ (running.id|string)[:8] }} &middot; attempts{% else %}Worker{% endif %}</span></div>
+</div>
+{% if credit is none %}<div class="notice err">Couldn't read OpenRouter credit (no key on this service, or the API didn't answer). The worker checks again before each job.</div>{% endif %}
+
+<h2>Task banks (version {{ params.version }})</h2>
+<table>
+  <tr><th>Profile</th><th>Loaded</th><th>Tasks</th><th>Hard</th><th>Content hash</th></tr>
+  {% for b in banks %}
+  <tr><td>{{ b.profile }}</td>
+    <td>{% if b.loaded %}<span class="pill ok">yes</span>{% else %}<span class="pill warn">not uploaded</span>{% endif %}</td>
+    <td>{{ b.n or "—" }}</td><td>{{ b.hard or "—" }}</td><td class="mono muted">{{ b.hash or "—" }}</td></tr>
+  {% endfor %}
+</table>
+<div class="sub" style="margin-top:6px;">Banks are uploaded from the command line (scripts/upload_task_bank.py); task content is never shown here.</div>
+
+<h2>Coverage: {{ params.priority_set }} at version {{ params.version }}</h2>
+<table>
+  <tr><th>Offering</th>{% for pr in profiles %}<th>{{ pr }}</th>{% endfor %}</tr>
+  {% for row in coverage %}
+  <tr><td class="mono">{{ row.name }}{% if not row.found %} <span class="pill warn">not in catalog</span>{% endif %}</td>
+    {% for q in row.cells %}
+    <td>{% if q.score is not none %}
+      <b>{{ "%.2f"|format(q.score) }}</b> <span class="muted">[{{ "%.2f"|format(q.ci[0]) }}–{{ "%.2f"|format(q.ci[1]) }}]</span><br>
+      <span class="pill {% if q.maturity == 'S3' %}ok{% else %}off{% endif %}">{{ q.maturity }}</span>
+      n={{ q.sample_size }} &middot; {{ q.eval_age_days }}d
+      {% if q.eval_stale %}<span class="pill warn">stale</span>{% endif %}
+    {% else %}<span class="muted">not evaluated</span>{% endif %}</td>
+    {% endfor %}</tr>
+  {% endfor %}
+</table>
+<div class="sub" style="margin-top:6px;">Stale after {{ stale_days }} days. S3 needs 30+ scored tasks.</div>
+
+<h2>Start a job</h2>
+<form method="post" class="form-grid">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {{ param_fields(params) }}
+  <label>Confirm spend</label>
+  <span><label><input type="checkbox" name="confirm_spend" value="yes"> I confirm this job may spend up to the total cap above</label>
+    <span class="muted">(needed to queue; not needed to preview)</span></span>
+  <span></span>
+  <span>
+    <button class="btn secondary" type="submit" formaction="/admin/evals/preview">Preview (spends $0)</button>
+    <button class="btn" type="submit" formaction="/admin/evals/run">Queue job</button>
+  </span>
+</form>
+
+{% if preview %}
+<h2>Preview</h2>
+<table>
+  <tr><th>Profile</th><th>Will run</th><th>Skipped</th><th>Attempts</th><th>Estimated cost</th></tr>
+  {% set ns = namespace(total=0.0, unknown=false) %}
+  {% for p in preview %}
+  <tr><td>{{ p.profile }}</td>
+    <td>{% if p.bank_error %}<span class="pill warn">bank not loaded</span>{% else %}{{ p.targets|join(", ") or "—" }}{% endif %}</td>
+    <td>{% for name, reason in p.skipped %}<div class="muted">{{ name }}: {{ reason }}</div>{% endfor %}</td>
+    <td>{{ p.attempts }}</td>
+    <td>{% if p.est_cost_usd is none %}unknown{% set ns.unknown = true %}{% else %}${{ "%.4f"|format(p.est_cost_usd) }}{% set ns.total = ns.total + p.est_cost_usd %}{% endif %}</td></tr>
+  {% endfor %}
+  <tr><td colspan="4"><b>Total estimate</b></td><td><b>${{ "%.2f"|format(ns.total) }}{% if ns.unknown %} + unknown{% endif %}</b></td></tr>
+</table>
+<div class="sub" style="margin-top:6px;">An estimate from prompt sizes and typical answer lengths. Reasoning tokens aren't included, so real cost can be higher; the caps above are what's enforced.</div>
+{% endif %}
+
+<h2>Jobs</h2>
+<table>
+  <tr><th>Requested</th><th>Trigger</th><th>Status</th><th>Progress</th><th>Spent</th><th>Profiles</th><th>Result</th><th></th></tr>
+  {% for j in jobs %}
+  <tr>
+    <td>{{ j.requested_at.strftime("%Y-%m-%d %H:%M") if j.requested_at else "—" }}<div class="muted mono">{{ (j.id|string)[:8] }}</div></td>
+    <td>{{ j.trigger }}<div class="muted">{{ j.requested_by or "" }}</div></td>
+    <td><span class="pill {% if j.status == 'done' %}ok{% elif j.status in ('failed', 'interrupted') %}warn{% else %}off{% endif %}">{{ j.status }}</span>
+      {% if j.cancel_requested and j.status == 'running' %}<div class="muted">cancelling…</div>{% endif %}</td>
+    <td>{% if j.attempts_estimate %}<span class="bar"><span style="width: {{ [100, (100 * j.attempts_done / j.attempts_estimate)|round]|min }}%"></span></span> {% endif %}{{ j.attempts_done }}{% if j.attempts_estimate %}/{{ j.attempts_estimate }}{% endif %}</td>
+    <td>${{ "%.4f"|format(j.spent_usd or 0) }}</td>
+    {% set jp = j.params or {} %}<td class="muted">{% if jp.offerings %}<span class="mono">{{ jp.offerings|join(", ") }}</span><br>{% endif %}{{ (jp.profiles or [])|join(", ") }}<br>v{{ jp.version }} &middot; x{{ jp.repeats }} &middot; cap ${{ jp.max_total_budget_usd }}</td>
+    <td>{% if j.error %}<div class="notice err" style="margin:0;">{{ j.error }}</div>{% endif %}
+      {% for prof, e in ((j.summary or {}).profiles or {}).items() %}
+        {% for ev in e.evaluated %}<div><b>{{ prof }}</b> {{ ev.offering }}: {{ "%.2f"|format(ev.mean) }} [{{ "%.2f"|format(ev.ci[0]) }}–{{ "%.2f"|format(ev.ci[1]) }}] n={{ ev.n }} {{ ev.maturity or "" }}{% if ev.by_difficulty and ev.by_difficulty.hard %} &middot; hard {{ "%.0f"|format(100 * ev.by_difficulty.hard.pass_rate) }}%{% endif %}</div>{% endfor %}
+        {% if e.error %}<div class="muted">{{ prof }}: {{ e.error }}</div>{% endif %}
+      {% endfor %}</td>
+    <td>
+      {% if j.status in ('queued', 'running') and not j.cancel_requested %}
+      <form method="post" action="/admin/evals/jobs/{{ j.id }}/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn danger small" type="submit">Cancel</button></form>
+      {% elif j.status in ('failed', 'interrupted', 'cancelled') %}
+      <form method="post" action="/admin/evals/jobs/{{ j.id }}/rerun"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn secondary small" type="submit">Re-run</button></form>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="8" class="muted">No jobs yet.</td></tr>
+  {% endfor %}
+</table>
+
+<h2>Schedule</h2>
+<form method="post" action="/admin/evals/schedule" class="form-grid">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Enabled</label><span><input type="checkbox" name="enabled" {% if schedule.enabled %}checked{% endif %}> run automatically</span>
+  <label>Every (days)</label><input type="number" step="0.5" min="1" max="90" name="every_days" value="{{ schedule.every_days }}">
+  {{ param_fields(schedule.params or params) }}
+  <span></span><span><button class="btn" type="submit">Save schedule</button>
+  <span class="muted">A scheduled job is skipped while another job is queued or running. Targets with a fresh S3 score are skipped.</span></span>
+</form>
+{% endblock %}
+{% block footer %}Admin &middot; ModelLattice {{ build_version }} &middot; jobs run in the scheduler service{% endblock %}

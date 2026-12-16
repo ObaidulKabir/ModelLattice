@@ -198,6 +198,62 @@ addition 7 lands. Fix 4 was also widened: any offering with a known $0
 price counts as free, which catches OpenRouter's "Free Models Router"
 (no `:free` suffix).
 
+### Phase 2 (additions 7 and 8): built, not yet run in production
+
+- Five private `@2` banks of 50 tasks each, authored outside git and
+  uploaded to the `task_profile` table. All pass the upload validator: for
+  code-edit, every bug is proven to fail its tests and every fix to pass.
+- Repeats (n stays the task count), truncation handling for reasoning
+  models, text-output and tool-calling filters, and the `agent-os`
+  priority set (GPT-6 luna, sol, astra).
+
+Local live check, `openai/gpt-6-luna`, one attempt per task, about $0.11
+in total:
+
+| Profile | n | Mean | 95% interval | Maturity |
+|---|---|---|---|---|
+| structured-extraction@2 | 50 | 0.996 | 0.92–1.00 | S3 |
+| tool-use-agent@2 | 50 | 1.000 | 0.93–1.00 | S3 |
+| code-edit@2 | 50 | 1.000 | 0.93–1.00 | S3 |
+| rag-qa@2 | 50 | 0.970 | 0.88–0.99 | S3 |
+| summarization@2 | 50 | 0.941 | 0.84–0.98 | S3 |
+
+These are the first S3 scores ModelLattice has produced. Two
+structured-extraction misses turned out to be a scorer strictness issue (a
+trailing full stop) and an ambiguous date in the bank. Both are fixed.
+
+The cheapest candidate is at or near the ceiling on three profiles, so
+these banks may not separate luna, sol and astra. That still supports a
+decision ("all pass; the lower bound is ~0.93; choose the cheapest"), but
+a harder tier would be needed to rank them on quality.
+
+### Banks hardened, and an admin page for running evaluations
+
+- Each v2 bank is now 25 standard + 25 hard tasks, and scores report
+  `by_difficulty`. Calibration on `gpt-6-luna` after hardening:
+
+  | Profile | Standard pass | Hard pass |
+  |---|---|---|
+  | structured-extraction@2 | 100% | 100% |
+  | tool-use-agent@2 | 100% | 88% |
+  | code-edit@2 | 100% | 96% |
+  | rag-qa@2 | 100% | 96% |
+  | summarization@2 | 80% | 76% |
+
+  The hard tier barely separates GPT-6-class models. `gpt-6.2-sol` also
+  scored 100% on tool use. Summarization's misses are all word-limit
+  overruns. Until harder banks exist, these profiles answer "is this model
+  good enough?", and cost decides between models that pass.
+- `/admin/evals` (login, CSRF, 404 unless `ADMIN_PASSWORD` is set) queues
+  jobs, previews cost, and shows credit, banks, coverage and job history.
+  The scheduler service runs the jobs, and has an optional schedule that is
+  off by default. Verified locally:
+  - a real queued job ran in the worker (`gpt-6.2-sol`, tool use: 1.00,
+    S3, $0.057 against a $0.048 estimate) and was served by `/v1/compare`
+    immediately;
+  - a real cancel stopped a running job after 7 attempts ($0.007) with no
+    partial score published.
+
 ### Still open
 
 - The open decisions listed above. Phase 1 uses the review's suggested

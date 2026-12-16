@@ -304,10 +304,14 @@ app/connectors/registry.py  The one list of registered connectors, and
   connector (e.g. a future direct-from-provider one) is one dict entry.
 app/scheduler.py  Periodic refresh: runs every registered connector,
   then re-derives relationships, on a fixed interval
-  (CONNECTOR_REFRESH_INTERVAL_HOURS, default 6). Deliberately does NOT
-  schedule the evaluation runner - that spends real money per call and
-  stays a deliberate, explicit action with its own budget caps, never
-  something a timer triggers unattended.
+  (CONNECTOR_REFRESH_INTERVAL_HOURS, default 6). Also the worker for
+  evaluation jobs: it runs only jobs queued on /admin/evals, plus the
+  scheduled job once an admin turns the schedule on (off by default).
+app/evals/jobs.py  The one code path for a batch of evaluations - CLI,
+  admin page and schedule all use run_eval_job - plus preview/cost
+  estimate, the OpenRouter credit check, the queue and restart recovery.
+app/api/admin.py, app/admin_auth.py  The /admin/evals page and its login
+  (404 unless ADMIN_PASSWORD is set).
 scripts/
   seed.py           Illustrative dev data: 3 providers, 4 offerings,
                     pricing, one eval per offering, relationships.
@@ -318,7 +322,7 @@ scripts/
   recompute_eval_scores.py  One-off correction of scores published before
                     the 2026-12-16 fixes (dry run unless --apply).
 docs/reviews/     Design reviews and their implementation status.
-tests/            pytest suite against an in-memory SQLite DB (246 tests).
+tests/            pytest suite against an in-memory SQLite DB (274 tests).
 Dockerfile, .dockerignore, docker-compose.yml  Containerizes the app
   itself (postgres was already containerized) - an `app` service
   (migrations then uvicorn) and a profile-gated `scheduler` service, so
@@ -629,6 +633,103 @@ Locally it withdrew 24 of 39 scores and corrected 3 more that mixed in
 failed calls. It skipped the 3 `seed.py` demo fixtures, which aren't
 platform evals.
 
+### Phase 2: private 50-task banks, repeats and priority sets
+
+Phase 1 made scores honest. They still couldn't support a choice: every
+score was S2 because the banks hold 3-5 tasks. Phase 2 (review additions
+7 and 8) adds the machinery to reach S3, plus five new banks:
+
+- **Private v2 banks** (`app/evals/banks.py`). This repository is public,
+  and a model trained on the test set scores itself. So the ~50-task `@2`
+  banks are authored outside git (`evals_private/`, ignored by both git and
+  Docker) and uploaded into the `task_profile` table, which nothing in the
+  API, MCP server or dashboard reads. Every score's evidence records the
+  bank's content hash, so results trace to the exact bank without
+  publishing it. The `@1` banks stay public as worked samples.
+- **Upload with proof** (`scripts/upload_task_bank.py`, dry run unless
+  `--apply`). It checks ids, required fields and minimum size. For
+  code-edit it runs the real scorer to prove every buggy file fails its
+  tests and every reference fix passes. The reference fix is never sent to
+  a model.
+- **Repeats with honest n.** `run_evaluation(..., repeats=3)` runs each
+  task three times. A task scores the mean of its attempts and passes on a
+  majority. The interval's `n` is still the number of tasks, never
+  attempts. Repeats measure stability (`consistency`), not extra evidence.
+- **Reasoning models.** The client records `finish_reason`. An empty
+  completion cut off at the token limit is a `truncated` failure, not a
+  wrong answer, and v2 banks allow 4,096 tokens.
+- **Capability filters.** Batch selection skips offerings that can't
+  produce text (OpenRouter `output_modalities`, now stored in
+  `api_features`; this is how two music-generation models got text scores)
+  and, for tool use, offerings without tool calling.
+- **Priority sets** (`app/evals/priority.py`): offerings a consumer
+  actually chooses between. `agent-os` is GPT-6 luna, sol and astra. A
+  priority target is skipped only if it already holds a fresh S3 score on
+  that profile and version.
+- **No-tool tasks.** `score_tool_use` accepts `expected_tool=None`: the
+  task passes only if no tool is called. Calling a tool anyway is the
+  classic agent failure.
+- **Difficulty tiers.** Each v2 bank is 25 standard and 25 hard tasks
+  (`difficulty` on each task), and every score reports
+  `value.by_difficulty` with the per-tier pass rate and interval. A first
+  draft of the banks was too easy: the cheapest GPT-6 scored 94-100% on all
+  five, so they couldn't separate it from the pricier models. Hard tasks
+  need arithmetic or date calculations (extraction), a conversion or world
+  knowledge to fill an argument (tool use), subtle or multiple bugs (code),
+  two-fact reasoning and corrections (RAG), and tight limits with late
+  corrections or two opposing sides (summarization).
+
+```
+python -m scripts.upload_task_bank evals_private/code_edit_v2.json --apply
+python -m scripts.run_eval_batch --priority agent-os --all-profiles --version 2 --repeats 3 \
+    --judge-provider-model-name google/gemini-3.8-flash --max-run-budget-usd 10 --max-total-budget-usd 50 [--dry-run]
+```
+
+The judge for v2 is `google/gemini-3.8-flash`. It comes from a different
+developer than both the GPT-6 candidates and Claude, which drafted the
+banks, so its scores don't compound an authorship bias. Agent OS must
+request `…@2` profiles explicitly; `@1` scores remain as history.
+
+### Running evaluations from the admin page
+
+`/admin/evals` starts, watches, cancels and schedules evaluation jobs. It
+exists only when `ADMIN_PASSWORD` is set; otherwise every `/admin` route
+returns 404.
+
+- **The page never runs an evaluation.** "Queue job" writes an `eval_job`
+  row. The scheduler service picks it up within a minute and runs it,
+  through the same `run_eval_job` the CLI uses, writing scores straight
+  into the database the API serves. A redeploy of the web service can't
+  kill a run.
+- **What it shows:** remaining OpenRouter credit, spend this week against
+  the cap, which bank versions are loaded (content hash and task count,
+  never content), a coverage matrix for the priority set (score, interval,
+  maturity, age, stale), job history with live progress and results, and
+  the schedule.
+- **Preview** shows which models would run, which are skipped and why,
+  and an estimated cost, spending $0. The estimate leaves out reasoning
+  tokens; the caps are what's enforced.
+- **Guardrails:**
+  - credit is checked before every job, and a job is refused if credit is
+    below its total cap;
+  - per-run and per-job caps, plus the weekly cap inside the runner;
+  - one job at a time;
+  - Cancel stops after the current attempt, keeping completed runs and
+    publishing no partial score;
+  - a job a redeploy interrupted is marked `interrupted` and can be
+    re-run, which skips targets that already have a fresh S3 score;
+  - the schedule is off until an admin turns it on, and never stacks a
+    run on top of an active job.
+- **Login:** one shared password, an HMAC-signed `HttpOnly`,
+  `SameSite=Strict` cookie (12 hours), and CSRF tokens on every form.
+  There are no individual accounts; jobs record the requesting IP.
+- **The scheduler service needs the OpenRouter key too.** On Railway, add
+  it to `modellattice-scheduler` as a reference to the web service's
+  variable.
+- **Banks are still uploaded from the command line**
+  (`scripts/upload_task_bank.py`), so private task content never passes
+  through a web form.
+
 ### Keeping the MCP server honest about what it can do
 
 `mcp_server/server.py`'s own module docstring states the design goal:
@@ -704,12 +805,10 @@ firing twice at once. For production, run it as its own systemd unit,
 Windows Task Scheduler entry, or container; not built here, since this
 MVP runs everything from one dev machine.
 
-**Deliberately excluded**: the evaluation runner. It spends real money
-per call, so it stays `scripts/run_eval.py` - an explicit, one-at-a-time
-action with its own budget caps, never something a timer fires on its
-own. Scheduling it would need its own deliberate design (which
-offerings/profiles to prioritize out of hundreds, how to bound total
-spend across a whole run) - a real follow-up, not bundled in here.
+**Evaluations are different**: they spend real money, so the scheduler
+never starts one on its own initiative. It runs only jobs a person queued
+on `/admin/evals`, and the scheduled job once an admin has turned the
+schedule on there. See "Running evaluations from the admin page" below.
 
 ### Checking for regressions
 
@@ -882,9 +981,9 @@ Other endpoints: `GET /v1/models`, `GET /v1/offerings`, `GET /v1/compare`,
 
 Per the MVP scope in the concept doc (Section 5.2): no survey engine, no
 blind pairwise comparisons, no multi-hop path traversal, no hysteresis/
-switching-cost modelling, no cross-tenant aggregation, no scheduled
-evaluations (deliberate - see "Keeping the catalog fresh automatically"
-above), and no auth beyond a single shared API key. These are the
+switching-cost modelling, no cross-tenant aggregation, and no auth beyond a single shared API key
+(plus one shared admin password for `/admin/evals` - no individual
+accounts). These are the
 weeks 9-12 and post-MVP items in Section 12 of the concept document.
 
 **UMIM D12 (Deployment & Accessibility) now has real rows for Google's

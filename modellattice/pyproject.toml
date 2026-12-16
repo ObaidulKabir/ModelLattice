@@ -16,6 +16,8 @@ dependencies = [
     "mcp>=1.1,<2.0",
     "apscheduler>=3.10,<4.0",
     "jinja2>=3.1,<4.0",
+    # HTML form parsing for the admin pages (request.form()).
+    "python-multipart>=0.0.9,<1.0",
     # A RUNTIME dependency, not a dev/test tool: app/evals/scorers.py's
     # code-edit scorer shells out to pytest to actually run a candidate's
     # code fix. Belongs here, not in the dev-only group below - production

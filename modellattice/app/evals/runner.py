@@ -26,14 +26,8 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.evals import scorers
 from app.evals.model_client import CompletionResult
+from app.evals.banks import PROFILE_KINDS, Bank, UnknownTaskBankError, load_bank
 from app.evals.stats import MIN_SAMPLES_FOR_S3, confidence_interval, maturity_for, wilson_interval
-from app.evals.tasks import (
-    code_edit_v1,
-    rag_qa_v1,
-    structured_extraction_v1,
-    summarization_v1,
-    tool_use_agent_v1,
-)
 from app.models.catalog import Offering
 from app.models.evaluation import EvalResult, EvalRun
 from app.models.measurement import EvidenceSource, Measurement
@@ -53,8 +47,9 @@ class BudgetExceededError(RuntimeError):
     pass
 
 
-class UnknownTaskProfileError(RuntimeError):
-    pass
+# Same exception, kept under its original name for existing callers
+# (scripts/run_eval.py).
+UnknownTaskProfileError = UnknownTaskBankError
 
 
 class JudgeRequiredError(RuntimeError):
@@ -66,13 +61,7 @@ class ModelClientProtocol(typing.Protocol):
     def complete_with_tools(self, system: str, user: str, tools: list[dict], max_tokens: int = 512) -> CompletionResult: ...
 
 
-_PROFILES = {
-    "structured-extraction": (structured_extraction_v1, "text"),
-    "code-edit": (code_edit_v1, "code"),
-    "tool-use-agent": (tool_use_agent_v1, "tools"),
-    "rag-qa": (rag_qa_v1, "judge"),
-    "summarization": (summarization_v1, "judge"),
-}
+_PROFILES = PROFILE_KINDS  # profile key -> scoring kind (see app/evals/banks.py)
 
 
 def get_weekly_spent(db: Session) -> float:
@@ -121,18 +110,95 @@ class RunReport:
     # error, timeout, out of credits) or the judge failed - recorded as
     # EvalResult rows with score=None, never averaged in as zeros.
     failed_tasks: int = 0
+    # Stopped by a checkpoint (e.g. an admin cancelled the job). A cancelled
+    # run publishes no measurement - see run_evaluation.
+    cancelled: bool = False
 
 
 def _score_one_task(
-    task_profile_key: str, module, task: dict, completion: CompletionResult,
+    task_profile_key: str, bank, task: dict, completion: CompletionResult,
 ) -> scorers.ScoreResult:
     if task_profile_key == "structured-extraction":
-        return scorers.score_structured_extraction(completion.text, module.SCHEMA, task["gold"])
+        return scorers.score_structured_extraction(completion.text, bank.SCHEMA, task["gold"])
     if task_profile_key == "code-edit":
         return scorers.score_code_edit(completion.text, task["test_code"])
     if task_profile_key == "tool-use-agent":
         return scorers.score_tool_use(completion.tool_calls, task["expected_tool"], task["expected_args"])
     raise UnknownTaskProfileError(f"{task_profile_key!r} has no non-judge scorer")
+
+
+def _is_truncated(completion: CompletionResult, kind: str) -> bool:
+    """A completion cut off at max_tokens with nothing usable in it - the
+    usual sign of a reasoning model spending its whole budget thinking.
+    Not evidence the model can't do the task, so not scored."""
+    if completion.finish_reason != "length":
+        return False
+    if kind == "tools":
+        return not completion.tool_calls
+    return not (completion.text or "").strip()
+
+
+@dataclasses.dataclass
+class _Attempt:
+    """One call for one task: either a score, or a failure that is
+    recorded but never scored (infrastructure, judge or truncation)."""
+
+    result: scorers.ScoreResult | None
+    failure: str | None  # "infrastructure" | "judge" | "truncated"
+    raw: dict
+    cost: float
+    latency_ms: int | None
+
+
+def _attempt(
+    bank: Bank, task: dict, client, judge_client, judge_offering, offering, db: Session,
+) -> _Attempt:
+    kind = bank.kind
+    if kind == "tools":
+        completion = client.complete_with_tools(
+            system=bank.SYSTEM_PROMPT, user=task["prompt"], tools=bank.TOOLS, max_tokens=bank.max_tokens,
+        )
+    else:
+        user_text = task.get("prompt") or task.get("text")
+        if bank.key == "rag-qa":
+            user_text = f"Passage:\n{task['passage']}\n\nQuestion: {task['question']}"
+        elif bank.key == "summarization":
+            user_text = f"Document:\n{task['document']}\n\n(Limit: {task['max_words']} words.)"
+        completion = client.complete(system=bank.SYSTEM_PROMPT, user=user_text, max_tokens=bank.max_tokens)
+
+    if completion.error:
+        return _Attempt(None, "infrastructure", {"error": completion.error, "infrastructure_failure": True}, 0.0, completion.latency_ms)
+
+    cost = _estimate_call_cost(offering, db, completion.prompt_tokens, completion.completion_tokens) or 0.0
+    if _is_truncated(completion, kind):
+        return _Attempt(
+            None, "truncated",
+            {"error": f"truncated at max_tokens={bank.max_tokens} with no usable output", "truncated": True,
+             "completion_tokens": completion.completion_tokens},
+            cost, completion.latency_ms,
+        )
+
+    if kind != "judge":
+        return _Attempt(_score_one_task(bank.key, bank, task, completion), None, {}, cost, completion.latency_ms)
+
+    judge_completion = judge_client.complete(
+        system=scorers.JUDGE_SYSTEM_PROMPT, user=bank.build_judge_prompt(task, completion.text),
+    )
+    if judge_completion.error:
+        failure_msg = f"judge_error: {judge_completion.error}"
+    else:
+        cost += _estimate_call_cost(judge_offering, db, judge_completion.prompt_tokens, judge_completion.completion_tokens) or 0.0
+        result = scorers.score_via_judge(judge_completion.text)
+        if result.detail.get("error") != "invalid_judge_response":
+            result.detail["candidate_answer"] = completion.text[:500]
+            result.detail["same_provider_as_candidate"] = judge_offering.provider_id == offering.provider_id
+            return _Attempt(result, None, {}, cost, completion.latency_ms)
+        failure_msg = "invalid_judge_response"
+    # The judge failed, not the candidate - the answer was never graded.
+    return _Attempt(
+        None, "judge", {"error": failure_msg, "judge_failure": True, "candidate_answer": completion.text[:500]},
+        cost, completion.latency_ms,
+    )
 
 
 def run_evaluation(
@@ -144,10 +210,22 @@ def run_evaluation(
     judge_client: ModelClientProtocol | None = None,
     judge_offering: Offering | None = None,
     max_run_budget_usd: float | None = None,
+    repeats: int = 1,
+    checkpoint: typing.Callable[[], bool] | None = None,
 ) -> RunReport:
-    if task_profile_key not in _PROFILES:
-        raise UnknownTaskProfileError(f"no task bank implemented for {task_profile_key!r}")
-    module, kind = _PROFILES[task_profile_key]
+    """Runs every task in the bank `repeats` times. A task's score is the
+    mean of its scored attempts and it passes on a majority of them; the
+    published interval's n is the number of TASKS scored, never attempts -
+    repeats measure stability, they are not independent samples.
+
+    `checkpoint`, if given, is called after every attempt (progress
+    reporting, cancellation); returning False stops the run. A stopped run
+    keeps its EvalRun/EvalResult rows but publishes NO measurement: a
+    partial result would otherwise become the offering's "latest" score
+    and could replace a complete, larger-sample one."""
+    bank = load_bank(db, task_profile_key, task_profile_version)
+    kind = bank.kind
+    repeats = max(1, int(repeats))
 
     if kind == "judge" and (judge_client is None or judge_offering is None):
         raise JudgeRequiredError(
@@ -170,78 +248,54 @@ def run_evaluation(
     db.add(run)
     db.flush()
 
-    scores: list[float] = []
+    scores: list[float] = []  # one per task with at least one scored attempt
     passes = 0
-    failed_tasks = 0
+    consistent = 0
+    by_difficulty: dict[str, list[tuple[float, bool]]] = {}  # tier -> (task score, task passed)
+    failed_tasks = 0  # tasks with no scored attempt at all
+    failed_calls = 0  # unscored attempts (infrastructure / judge / truncated)
     total_spent = 0.0
+    over_budget = False
+    cancelled = False
 
-    for task in module.TASKS:
-        if kind == "tools":
-            completion = client.complete_with_tools(
-                system=module.SYSTEM_PROMPT, user=task["prompt"], tools=module.TOOLS,
-            )
-        else:
-            user_text = task.get("prompt") or task.get("text")
-            if kind == "judge" and task_profile_key == "rag-qa":
-                user_text = f"Passage:\n{task['passage']}\n\nQuestion: {task['question']}"
-            elif kind == "judge" and task_profile_key == "summarization":
-                user_text = f"Document:\n{task['document']}\n\n(Limit: {task['max_words']} words.)"
-            completion = client.complete(system=module.SYSTEM_PROMPT, user=user_text)
-
-        if completion.error:
-            # Infrastructure failure: the candidate was never reached.
-            # Recorded with score=None, never averaged in as a zero.
-            db.add(EvalResult(
-                eval_run_id=run.id, task_id=task["id"], score=None, passed=None, cost_usd=0.0,
-                latency_ms=completion.latency_ms, raw={"error": completion.error, "infrastructure_failure": True},
-            ))
-            failed_tasks += 1
-            continue
-
-        call_cost = _estimate_call_cost(offering, db, completion.prompt_tokens, completion.completion_tokens) or 0.0
-        total_spent += call_cost
-
-        if kind == "judge":
-            judge_prompt = module.build_judge_prompt(task, completion.text)
-            judge_completion = judge_client.complete(system=scorers.JUDGE_SYSTEM_PROMPT, user=judge_prompt)
-            judge_failure = None
-            if judge_completion.error:
-                judge_failure = f"judge_error: {judge_completion.error}"
-            else:
-                judge_cost = _estimate_call_cost(judge_offering, db, judge_completion.prompt_tokens, judge_completion.completion_tokens) or 0.0
-                total_spent += judge_cost
-                result = scorers.score_via_judge(judge_completion.text)
-                if result.detail.get("error") == "invalid_judge_response":
-                    judge_failure = "invalid_judge_response"
-            if judge_failure:
-                # The judge failed, not the candidate - the candidate's answer
-                # was never actually graded, so it is not scored either way.
+    for task in bank.TASKS:
+        attempt_scores: list[float] = []
+        attempt_passes: list[bool] = []
+        for rep in range(repeats):
+            a = _attempt(bank, task, client, judge_client, judge_offering, offering, db)
+            total_spent += a.cost
+            if a.failure:
+                failed_calls += 1
                 db.add(EvalResult(
-                    eval_run_id=run.id, task_id=task["id"], score=None, passed=None, cost_usd=round(call_cost, 6),
-                    latency_ms=completion.latency_ms,
-                    raw={"error": judge_failure, "judge_failure": True, "candidate_answer": completion.text[:500]},
+                    eval_run_id=run.id, task_id=task["id"], score=None, passed=None, cost_usd=round(a.cost, 6),
+                    latency_ms=a.latency_ms, raw={**a.raw, "repeat": rep},
                 ))
-                failed_tasks += 1
-                if total_spent > max_run_budget_usd:
-                    break
-                continue
-            result.detail["candidate_answer"] = completion.text[:500]
-            result.detail["same_provider_as_candidate"] = judge_offering.provider_id == offering.provider_id
+            else:
+                attempt_scores.append(a.result.score)
+                attempt_passes.append(bool(a.result.passed))
+                db.add(EvalResult(
+                    eval_run_id=run.id, task_id=task["id"], score=a.result.score, passed=a.result.passed,
+                    cost_usd=round(a.cost, 6), latency_ms=a.latency_ms, raw={**a.result.detail, "repeat": rep},
+                ))
+            if checkpoint is not None and checkpoint() is False:
+                cancelled = True
+                break
+            if total_spent > max_run_budget_usd:
+                over_budget = True  # stop early rather than overspend; partial results are still real evidence
+                break
+
+        if attempt_scores:
+            task_score = sum(attempt_scores) / len(attempt_scores)
+            task_passed = sum(attempt_passes) > len(attempt_passes) / 2
+            scores.append(task_score)
+            passes += int(task_passed)
+            consistent += int(len(set(attempt_passes)) == 1)
+            if task.get("difficulty"):
+                by_difficulty.setdefault(task["difficulty"], []).append((task_score, task_passed))
         else:
-            result = _score_one_task(task_profile_key, module, task, completion)
-
-        scores.append(result.score)
-        passes += int(result.passed)
-
-        db.add(
-            EvalResult(
-                eval_run_id=run.id, task_id=task["id"], score=result.score, passed=result.passed,
-                cost_usd=round(call_cost, 6), latency_ms=completion.latency_ms, raw=result.detail,
-            )
-        )
-
-        if total_spent > max_run_budget_usd:
-            break  # stop early rather than overspend; partial results are still real evidence
+            failed_tasks += 1
+        if over_budget or cancelled:
+            break
 
     run.finished_at = dt.datetime.now(dt.timezone.utc)
     run.spent_usd = round(total_spent, 6)
@@ -252,11 +306,12 @@ def run_evaluation(
     # n == 0 (every call failed) publishes NO measurement: the offering stays
     # "not evaluated", exactly as if the run had never happened, and the
     # EvalResult rows above remain the record of what failed and why.
-    if interval.n > 0:
+    if interval.n > 0 and not cancelled:
         evidence = EvidenceSource(
             type=EvidenceType.PLATFORM_EVAL.value,
             uri=f"eval_run:{run.id}",
             method=f"ModelLattice evaluation runner: {task_profile_key}@{task_profile_version}"
+            f" (bank {bank.content_hash}, repeats {repeats})"
             + (f" (judge: {judge_offering.provider_model_name})" if judge_offering else ""),
             collected_at=now,
         )
@@ -265,7 +320,11 @@ def run_evaluation(
 
         measurement = Measurement(
             subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key="task_quality_score",
-            value=_quality_value(interval, passes, failed_tasks),
+            value=_quality_value(
+                interval, passes, failed_calls, repeats=repeats,
+                consistency=(consistent / interval.n) if repeats > 1 else None,
+                by_difficulty=by_difficulty,
+            ),
             status=MeasurementStatus.SUPPORTED.value,
             context={"task_profile": f"{task_profile_key}@{task_profile_version}"},
             evidence_id=evidence.id, confidence=min(1.0, interval.n / MIN_SAMPLES_FOR_S3), sample_size=interval.n,
@@ -281,23 +340,43 @@ def run_evaluation(
         eval_run_id=run.id, task_profile=f"{task_profile_key}@{task_profile_version}", offering_id=offering.id,
         n_tasks=interval.n, mean_score=interval.mean, ci_low=interval.lo, ci_high=interval.hi,
         pass_rate=(passes / interval.n) if interval.n else 0.0, spent_usd=run.spent_usd, measurement_id=measurement_id,
-        failed_tasks=failed_tasks,
+        failed_tasks=failed_tasks, cancelled=cancelled,
     )
 
 
-def _quality_value(interval, passes: int, failed_tasks: int) -> dict:
+def _quality_value(
+    interval, passes: int, failed_calls: int, repeats: int = 1, consistency: float | None = None,
+    by_difficulty: dict[str, list[tuple[float, bool]]] | None = None,
+) -> dict:
     """The published task_quality_score value. `raw`/`ci` keep their
     existing meaning (mean score, interval on it) so every reader stays
-    compatible; `n`, the pass rate with its own Wilson interval, and the
-    count of unscored (failed-call) tasks are added so a consumer can see
+    compatible; `n` (distinct tasks scored), the pass rate with its own
+    Wilson interval, unscored attempts, repeats and - with repeats - the
+    share of tasks whose attempts agreed are added so a consumer can see
     how much evidence stands behind the number."""
     pass_lo, pass_hi = wilson_interval(passes / interval.n, interval.n)
-    return {
+    value = {
         "raw": round(interval.mean, 4),
         "ci": [round(interval.lo, 4), round(interval.hi, 4)],
         "ci_method": "wilson",
         "n": interval.n,
         "pass_rate": round(passes / interval.n, 4),
         "pass_ci": [round(pass_lo, 4), round(pass_hi, 4)],
-        "failed_calls": failed_tasks,
+        "failed_calls": failed_calls,
     }
+    if repeats > 1:
+        value["repeats"] = repeats
+        value["consistency"] = round(consistency, 4) if consistency is not None else None
+    if by_difficulty:
+        # Per tier, so a reader can see WHERE a model loses points: two
+        # models can tie on the headline score and differ on hard tasks.
+        value["by_difficulty"] = {
+            tier: {
+                "n": len(rows),
+                "mean": round(sum(sc for sc, _ in rows) / len(rows), 4),
+                "pass_rate": round(sum(1 for _, ok in rows if ok) / len(rows), 4),
+                "pass_ci": [round(x, 4) for x in wilson_interval(sum(1 for _, ok in rows if ok) / len(rows), len(rows))],
+            }
+            for tier, rows in sorted(by_difficulty.items())
+        }
+    return value

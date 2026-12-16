@@ -196,7 +196,7 @@ def test_mcp_refuses_an_unknown_task_profile():
 def test_known_profiles_match_the_task_banks():
     from app.task_profiles import KNOWN_TASK_PROFILES
 
-    assert set(KNOWN_TASK_PROFILES) == {f"{k}@1" for k in runner_module._PROFILES}
+    assert set(KNOWN_TASK_PROFILES) == {f"{k}@{v}" for k in runner_module._PROFILES for v in (1, 2)}
 
 
 # --- fix 4: free variants ------------------------------------------------------

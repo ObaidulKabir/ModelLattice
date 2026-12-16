@@ -11,3 +11,4 @@ modellattice.egg-info/
 tests/
 *.db
 *.sqlite3
+evals_private/

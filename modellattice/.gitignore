@@ -11,3 +11,7 @@ venv/
 .DS_Store
 dist/
 build/
+
+# Private v2+ task banks - never commit: the repo is public and a model
+# trained on the test set scores itself (app/evals/banks.py).
+evals_private/

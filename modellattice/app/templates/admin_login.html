@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Admin login{% endblock %}
+{% block content %}
+<h1>Admin login</h1>
+<div class="sub">Evaluation jobs spend real money. Sign in with the admin password.</div>
+{% if error %}<div class="notice err">{{ error }}</div>{% endif %}
+<form method="post" action="/admin/login" class="form-grid" style="max-width: 520px;">
+  <label for="password">Password</label>
+  <input type="password" id="password" name="password" autocomplete="current-password" required autofocus
+         style="padding:5px 8px;border:1px solid var(--rule);border-radius:4px;width:260px;">
+  <span></span><span><button class="btn" type="submit">Sign in</button></span>
+</form>
+{% endblock %}
+{% block footer %}Admin &middot; ModelLattice {{ build_version }}{% endblock %}
