@@ -318,7 +318,7 @@ scripts/
   recompute_eval_scores.py  One-off correction of scores published before
                     the 2026-12-16 fixes (dry run unless --apply).
 docs/reviews/     Design reviews and their implementation status.
-tests/            pytest suite against an in-memory SQLite DB (240 tests).
+tests/            pytest suite against an in-memory SQLite DB (246 tests).
 Dockerfile, .dockerignore, docker-compose.yml  Containerizes the app
   itself (postgres was already containerized) - an `app` service
   (migrations then uvicorn) and a profile-gated `scheduler` service, so
@@ -595,8 +595,11 @@ failed provider calls** (HTTP 402 out of credits, 429 rate limits, 404 on
   another profile's score. Unknown profiles are refused with 422 by
   `/v1/recommend` and `/v1/compare`, and with an error by the MCP tools
   (`app/task_profiles.py`).
-- **Free variants** (`:free`) are left out of `/v1/recommend` - listed
-  under `excluded` with the reason - unless `include_free_variants: true`.
+- **Free variants** (`:free` slugs, and any offering with a known $0
+  price such as OpenRouter's "Free Models Router") are left out of
+  `/v1/recommend` - listed under `excluded` with the reason - unless
+  `include_free_variants: true`. A variable or unknown price is never
+  read as $0.
   Every recommendation carries `is_free_variant`.
 - **Stale results**: `freshness.eval_stale` is true past 14 days, with a
   line in `why`. Weekly re-evaluation itself is NOT scheduled: evals spend
@@ -740,8 +743,16 @@ confidence 0.6, real version-lineage edges (e.g. Claude Opus's full
 4.1->4.5->4.6->4.7->4.8->5->5.5 chain) at confidence 0.65 - both naming
 heuristics, not provider confirmations - plus substitution edges wherever
 two offerings have real measured scores within 0.10 of each other on the
-same task profile, at a confidence that scales with how close the scores
-are and how much sample size backs them. `GET /v1/alternatives/{id}`
+same task profile **and both scores are S3** (30+ scored tasks), at a
+confidence that scales with how close the scores are. Two models that
+each passed 3 of 3 tasks (Wilson intervals [0.44, 1.0]) are not evidence
+of interchangeability, so no edge is written for them; edges written
+earlier that current evidence no longer supports are retired on every
+run. With today's 3-5 task banks that means no evidence-derived
+substitution edges until the banks grow (review addition 7). Edges are
+per task profile - keying them on the offering pair alone made every
+run since 2026-11-26 fail with `MultipleResultsFound`, swallowed by the
+scheduler, until fixed on 2026-12-16. `GET /v1/alternatives/{id}`
 (and the MCP `get_alternatives` tool) surface these from either side of
 the edge correctly - the direction and wording differ (forward vs
 reverse), never assumed symmetric.

@@ -100,15 +100,15 @@ def test_rerun_updates_rather_than_duplicates(db_session):
     assert summary2.tier_edges_written == 0  # updated in place, not counted as newly written
 
 
-def _quality_measurement(db, offering, score, task_profile, sample_size=10):
-    db.add(
-        Measurement(
+def _quality_measurement(db, offering, score, task_profile, sample_size=30):
+    m = Measurement(
             subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key="task_quality_score",
             value={"raw": score}, status=MeasurementStatus.SUPPORTED.value,
             context={"task_profile": task_profile}, sample_size=sample_size,
             observed_at=dt.datetime.now(dt.timezone.utc),
-        )
     )
+    db.add(m)
+    return m
 
 
 def test_substitution_derived_from_close_scores(db_session):
@@ -122,8 +122,8 @@ def test_substitution_derived_from_close_scores(db_session):
     off_a = _offering_for(db_session, model_a, host, "a/model-a")
     off_b = _offering_for(db_session, model_b, host, "b/model-b")
 
-    _quality_measurement(db_session, off_a, 0.90, "demo@1")
-    _quality_measurement(db_session, off_b, 0.93, "demo@1")  # delta 0.03, within threshold
+    _quality_measurement(db_session, off_a, 0.90, "structured-extraction@1")
+    _quality_measurement(db_session, off_b, 0.93, "structured-extraction@1")  # delta 0.03, within threshold
     db_session.commit()
 
     summary = infer_substitution_from_evidence(db_session)
@@ -158,6 +158,62 @@ def test_substitution_is_one_edge_per_task_profile_and_reruns_cleanly(db_session
     assert sorted(r.conditions["task_categories"][0] for r in rels) == ["code-edit@1", "structured-extraction@1"]
 
 
+def _two_offerings(db_session):
+    dev = _provider_and_models(db_session)
+    host = Provider(name="SomeHost", type="host")
+    db_session.add(host)
+    db_session.flush()
+    off_a = _offering_for(db_session, _model(db_session, dev, "Model A"), host, "a/model-a")
+    off_b = _offering_for(db_session, _model(db_session, dev, "Model B"), host, "b/model-b")
+    return off_a, off_b
+
+
+def test_no_substitution_from_small_samples_even_when_both_are_perfect(db_session):
+    """3 of 3 vs 3 of 3: Wilson intervals [0.44, 1.0] each - "close scores"
+    here is no evidence the two models are interchangeable."""
+    off_a, off_b = _two_offerings(db_session)
+    _quality_measurement(db_session, off_a, 1.0, "structured-extraction@1", sample_size=3)
+    _quality_measurement(db_session, off_b, 1.0, "structured-extraction@1", sample_size=29)
+    db_session.commit()
+
+    summary = infer_substitution_from_evidence(db_session)
+    assert summary.substitution_edges_written == 0
+    assert summary.pairs_below_evidence_bar == 1
+    assert db_session.execute(select(Relationship)).scalars().all() == []
+
+
+def test_edges_no_longer_supported_by_evidence_are_retired(db_session):
+    off_a, off_b = _two_offerings(db_session)
+    m_a = _quality_measurement(db_session, off_a, 0.90, "structured-extraction@1")
+    _quality_measurement(db_session, off_b, 0.92, "structured-extraction@1")
+    # A hand-curated substitution with a different method must survive.
+    db_session.add(Relationship(
+        type=RelationshipType.SUBSTITUTION.value, source_type="offering", source_id=off_b.id,
+        target_type="offering", target_id=off_a.id, forward_profile={"method": "provider_doc"},
+    ))
+    db_session.commit()
+    assert infer_substitution_from_evidence(db_session).substitution_edges_written == 1
+
+    m_a.status = MeasurementStatus.NOT_EVALUATED.value  # e.g. withdrawn by recompute_eval_scores
+    db_session.commit()
+    summary = infer_substitution_from_evidence(db_session)
+    assert summary.substitution_edges_retired == 1
+    remaining = db_session.execute(select(Relationship)).scalars().all()
+    assert [r.forward_profile["method"] for r in remaining] == ["provider_doc"]
+
+
+def test_edge_from_a_since_shrunk_sample_is_retired(db_session):
+    off_a, off_b = _two_offerings(db_session)
+    m_a = _quality_measurement(db_session, off_a, 0.90, "structured-extraction@1")
+    _quality_measurement(db_session, off_b, 0.92, "structured-extraction@1")
+    db_session.commit()
+    infer_substitution_from_evidence(db_session)
+    m_a.sample_size = 5  # recomputed without failed calls - now below S3
+    db_session.commit()
+    assert infer_substitution_from_evidence(db_session).substitution_edges_retired == 1
+    assert db_session.execute(select(Relationship)).scalars().all() == []
+
+
 def test_substitution_not_created_when_scores_too_far_apart(db_session):
     dev = _provider_and_models(db_session)
     host = Provider(name="SomeHost", type="host")
@@ -169,8 +225,8 @@ def test_substitution_not_created_when_scores_too_far_apart(db_session):
     off_a = _offering_for(db_session, model_a, host, "a/model-a")
     off_b = _offering_for(db_session, model_b, host, "b/model-b")
 
-    _quality_measurement(db_session, off_a, 0.90, "demo@1")
-    _quality_measurement(db_session, off_b, 0.40, "demo@1")  # delta 0.5, far beyond threshold
+    _quality_measurement(db_session, off_a, 0.90, "structured-extraction@1")
+    _quality_measurement(db_session, off_b, 0.40, "structured-extraction@1")  # delta 0.5, far beyond threshold
     db_session.commit()
 
     summary = infer_substitution_from_evidence(db_session)

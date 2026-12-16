@@ -32,7 +32,7 @@ from app.services.ranking import (
     rank_sort_key,
 )
 from app.services.ranking import latest_measurement as _latest_measurement
-from app.services.variants import is_free_variant
+from app.services.variants import is_free_offering
 
 INELIGIBLE_LIFECYCLES = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
 
@@ -239,8 +239,9 @@ def build_recommendation(
         p95_latency_ms = (latency_m.value or {}).get("raw") if latency_m else None
 
         reason = _check_hard_constraints(offering, constraints, cost_per_1k, p95_latency_ms)
-        if reason is None and not include_free_variants and is_free_variant(offering):
-            reason = "free variant: rate-limited and priced at $0, which skews cost ranking (set include_free_variants=true to include)"
+        free = is_free_offering(offering, cost_per_1k)
+        if reason is None and not include_free_variants and free:
+            reason = "free variant: priced at $0 (usually rate-limited), which skews cost ranking (set include_free_variants=true to include)"
         if reason:
             excluded.append(
                 Exclusion(offering=offering, provider_name=provider_name, model_name=model_name, reason=reason)
@@ -281,7 +282,7 @@ def build_recommendation(
                 quality_sample_size=q.sample_size,
                 eval_age_days=q.eval_age_days,
                 eval_stale=q.eval_stale,
-                is_free_variant=is_free_variant(offering),
+                is_free_variant=free,
                 evidence=evidence,
                 why=why,
             )
@@ -400,7 +401,7 @@ def evaluate_offerings(
                 quality_sample_size=q.sample_size,
                 eval_age_days=q.eval_age_days,
                 eval_stale=q.eval_stale,
-                is_free_variant=is_free_variant(offering),
+                is_free_variant=is_free_offering(offering, cost_per_1k),
                 evidence=evidence,
                 why=[],
             )

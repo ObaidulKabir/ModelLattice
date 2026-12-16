@@ -23,7 +23,8 @@ def main() -> None:
         subs = infer_substitution_from_evidence(db)
         print(
             f"evidence-derived substitution: {subs.substitution_edges_written} edge(s) written/updated "
-            f"({subs.pairs_considered} measurement pair(s) considered)"
+            f"({subs.pairs_considered} measurement pair(s) considered, {subs.pairs_below_evidence_bar} close but "
+            f"below the S3 evidence bar); {subs.substitution_edges_retired} edge(s) retired"
         )
     finally:
         db.close()

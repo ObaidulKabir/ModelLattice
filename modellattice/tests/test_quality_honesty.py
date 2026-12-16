@@ -219,6 +219,23 @@ def test_free_variants_are_excluded_by_default_and_flagged_when_included(client,
     assert flags == {str(paid.id): False, str(free.id): True}
 
 
+def test_a_known_zero_price_counts_as_free_even_without_the_suffix(client, db_session):
+    """OpenRouter's "Free Models Router" has no ':free' suffix but costs $0."""
+    paid = _offering(db_session, "vendor/model", price=1.0)
+    router = _offering(db_session, "openrouter/free", price=0.0)
+    body = client.post("/v1/recommend", json={"task_profile": "rag-qa@1", "policy": "cost_first"}).json()
+    assert [r["offering_id"] for r in body["recommendations"]] == [str(paid.id)]
+    assert any(e["offering_id"] == str(router.id) and "free variant" in e["reason"] for e in body["excluded"])
+
+
+def test_an_unknown_price_is_never_treated_as_free(db_session):
+    from app.services.variants import is_free_offering
+
+    o = _offering(db_session, "vendor/variable")
+    assert is_free_offering(o, None) is False
+    assert is_free_offering(o, 0.0) is True
+
+
 # --- fix 5: stale results -------------------------------------------------------
 
 

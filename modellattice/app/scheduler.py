@@ -54,8 +54,10 @@ def refresh_relationships_job() -> None:
         lineage = infer_version_lineage_from_pure_numeric_ids(db)
         subs = infer_substitution_from_evidence(db)
         logger.info(
-            "relationships: tier_edges_written=%d lineage_edges_written=%d substitution_edges_written=%d (pairs_considered=%d)",
-            tiers.tier_edges_written, lineage.lineage_edges_written, subs.substitution_edges_written, subs.pairs_considered,
+            "relationships: tier_edges_written=%d lineage_edges_written=%d substitution_edges_written=%d "
+            "substitution_edges_retired=%d (pairs_considered=%d, below_evidence_bar=%d)",
+            tiers.tier_edges_written, lineage.lineage_edges_written, subs.substitution_edges_written,
+            subs.substitution_edges_retired, subs.pairs_considered, subs.pairs_below_evidence_bar,
         )
     except Exception:
         logger.exception("relationship inference failed")

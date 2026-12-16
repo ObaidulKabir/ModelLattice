@@ -14,8 +14,13 @@ it (v0.1 Section 3: "evidence before assertion"; Section 11.2:
    module writes are grounded in our own task_quality_score measurements
    - two offerings evaluated on the SAME task profile with close scores.
    This is real evidence we produced ourselves (the eval runner), not a
-   guess; confidence scales with how close the scores are and how much
-   sample size backs them.
+   guess - but only when BOTH scores are S3, i.e. backed by at least
+   MIN_SAMPLES_FOR_S3 scored tasks (app/evals/stats.py). Two models that
+   each passed 3 of 3 tasks have Wilson intervals of [0.44, 1.0]: their
+   scores being "close" says nothing about interchangeability. Edges this
+   method wrote earlier that no longer meet the bar (too few tasks, a
+   withdrawn or deleted measurement, scores drifted apart) are retired on
+   each run, so the graph always reflects current evidence.
 3. `infer_version_lineage_from_pure_numeric_ids`: chains same-family model
    names ending in a trailing numeric version ("Claude Opus 4.5" ->
    "Claude Opus 5") into Model.lineage_parent_id plus a LINEAGE edge.
@@ -37,6 +42,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.evals.stats import MIN_SAMPLES_FOR_S3
 from app.models.catalog import Model
 from app.models.measurement import EvidenceSource, Measurement
 from app.models.relationship import Relationship
@@ -44,6 +50,7 @@ from app.models.types import EvidenceType, MeasurementStatus, RelationshipType, 
 
 TIER_CONFIDENCE = 0.6
 SUBSTITUTION_MAX_DELTA = 0.10
+SUBSTITUTION_METHOD = "measurement_comparison"
 LINEAGE_CONFIDENCE = 0.65
 
 # Base name + trailing numeric version, e.g. "Claude Opus 4.5" -> base
@@ -69,6 +76,8 @@ class InferenceSummary:
     substitution_edges_written: int = 0
     lineage_edges_written: int = 0
     pairs_considered: int = 0
+    pairs_below_evidence_bar: int = 0  # close scores, but at least one side has < MIN_SAMPLES_FOR_S3 tasks
+    substitution_edges_retired: int = 0
 
 
 def _upsert_relationship(
@@ -241,6 +250,8 @@ def infer_substitution_from_evidence(db: Session) -> InferenceSummary:
         if profile:
             by_profile.setdefault(profile, []).append(m)
 
+    qualifying: set[tuple[uuid.UUID, uuid.UUID, str]] = set()
+
     for profile, group in by_profile.items():
         # One measurement per (subject, profile): keep only the latest per subject.
         latest_by_subject: dict[uuid.UUID, Measurement] = {}
@@ -258,13 +269,17 @@ def infer_substitution_from_evidence(db: Session) -> InferenceSummary:
                 delta = abs(score_a - score_b)
                 if delta > SUBSTITUTION_MAX_DELTA:
                     continue
+                if (m_a.sample_size or 0) < MIN_SAMPLES_FOR_S3 or (m_b.sample_size or 0) < MIN_SAMPLES_FOR_S3:
+                    summary.pairs_below_evidence_bar += 1
+                    continue
 
-                sample_a, sample_b = m_a.sample_size or 1, m_b.sample_size or 1
+                sample_a, sample_b = m_a.sample_size, m_b.sample_size
                 confidence = max(0.0, 1 - delta / SUBSTITUTION_MAX_DELTA) * min(1.0, (sample_a + sample_b) / 20)
 
                 # Canonical ordering so a re-run updates the same row rather
                 # than creating (A,B) one time and (B,A) the next.
                 source_id, target_id = sorted([subj_a, subj_b], key=str)
+                qualifying.add((source_id, target_id, profile))
                 score_source = score_a if source_id == subj_a else score_b
                 score_target = score_b if source_id == subj_a else score_a
 
@@ -272,17 +287,30 @@ def infer_substitution_from_evidence(db: Session) -> InferenceSummary:
                     db, RelationshipType.SUBSTITUTION.value, SubjectType.OFFERING.value, source_id, target_id,
                     forward_profile={
                         "task_profile": profile, "quality_delta": round(score_target - score_source, 4),
-                        "method": "measurement_comparison",
+                        "method": SUBSTITUTION_METHOD,
                     },
                     reverse_profile={
                         "task_profile": profile, "quality_delta": round(score_source - score_target, 4),
-                        "method": "measurement_comparison", "note": "assessed from the same measurement pair; not an independent reverse evaluation",
+                        "method": SUBSTITUTION_METHOD, "note": "assessed from the same measurement pair; not an independent reverse evaluation",
                     },
                     conditions={"task_categories": [profile]},
                     evidence_ids=[f"measurement:{m_a.id}", f"measurement:{m_b.id}"],
                     confidence=round(confidence, 3),
                 )
                 summary.substitution_edges_written += int(written)
+
+    # Retire edges this method wrote that current evidence no longer
+    # supports. Only touches SUBSTITUTION_METHOD edges - never a
+    # hand-curated or differently-derived substitution.
+    for rel in db.execute(
+        select(Relationship).where(Relationship.type == RelationshipType.SUBSTITUTION.value)
+    ).scalars().all():
+        if (rel.forward_profile or {}).get("method") != SUBSTITUTION_METHOD:
+            continue
+        profile = (rel.forward_profile or {}).get("task_profile")
+        if (rel.source_id, rel.target_id, profile) not in qualifying:
+            db.delete(rel)
+            summary.substitution_edges_retired += 1
 
     db.commit()
     return summary

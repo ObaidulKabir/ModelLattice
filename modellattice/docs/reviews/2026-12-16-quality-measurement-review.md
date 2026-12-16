@@ -187,6 +187,17 @@ scheduler logged and swallowed. The upsert keyed substitution edges on the
 offering pair alone, although they are per task profile. It is now keyed
 on the task profile as well, and each insert is flushed.
 
+Once that fix deployed, the scheduler's first successful run in three
+weeks wrote 2,660 substitution edges (3,150 in total). 2,165 of them rested
+on two models that both scored perfectly on 3-5 tasks. Substitution
+inference now requires both scores to be S3 (30+ scored tasks), and each
+run retires edges it wrote earlier that current evidence no longer
+supports, including 156 that pointed to deleted measurements. With today's
+task banks this leaves no evidence-derived substitution edges until
+addition 7 lands. Fix 4 was also widened: any offering with a known $0
+price counts as free, which catches OpenRouter's "Free Models Router"
+(no `:free` suffix).
+
 ### Still open
 
 - The open decisions listed above. Phase 1 uses the review's suggested

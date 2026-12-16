@@ -164,7 +164,10 @@ def main(argv: list[str] | None = None) -> int:
                 from app.relationships.infer import infer_substitution_from_evidence
 
                 summary = infer_substitution_from_evidence(db)
-                print(f"  substitution edges rebuilt from corrected scores: {summary.substitution_edges_written}")
+                print(
+                    f"  substitution edges rebuilt from corrected scores: {summary.substitution_edges_written} written, "
+                    f"{summary.substitution_edges_retired} retired"
+                )
         return 0
     finally:
         db.close()
