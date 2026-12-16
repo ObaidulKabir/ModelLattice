@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.evals import scorers
 from app.evals.model_client import CompletionResult
-from app.evals.stats import confidence_interval
+from app.evals.stats import MIN_SAMPLES_FOR_S3, confidence_interval, maturity_for, wilson_interval
 from app.evals.tasks import (
     code_edit_v1,
     rag_qa_v1,
@@ -40,7 +40,13 @@ from app.models.measurement import EvidenceSource, Measurement
 from app.models.types import EvidenceType, MeasurementStatus, SubjectType
 from app.services.cost import _is_known_price, get_current_prices
 
-MIN_SAMPLES_FOR_S3 = 3
+# Where a provider call fails (HTTP 402/404/429, timeout, transport error)
+# the task is recorded but NOT scored: a call that never reached the model
+# says nothing about the model's quality, and v0.1 Section 5.1 / v0.2
+# Section 7 forbid turning missing evidence into a zero. A model that was
+# reached and answered badly (invalid JSON, failing tests, wrong tool)
+# still scores 0 - that IS evidence about the model.
+_ = MIN_SAMPLES_FOR_S3  # re-exported for callers that imported it from here
 
 
 class BudgetExceededError(RuntimeError):
@@ -111,6 +117,10 @@ class RunReport:
     pass_rate: float
     spent_usd: float
     measurement_id: uuid.UUID | None
+    # Tasks that produced no score because a provider call failed (HTTP
+    # error, timeout, out of credits) or the judge failed - recorded as
+    # EvalResult rows with score=None, never averaged in as zeros.
+    failed_tasks: int = 0
 
 
 def _score_one_task(
@@ -162,6 +172,7 @@ def run_evaluation(
 
     scores: list[float] = []
     passes = 0
+    failed_tasks = 0
     total_spent = 0.0
 
     for task in module.TASKS:
@@ -178,8 +189,13 @@ def run_evaluation(
             completion = client.complete(system=module.SYSTEM_PROMPT, user=user_text)
 
         if completion.error:
-            db.add(EvalResult(eval_run_id=run.id, task_id=task["id"], score=0.0, passed=False, cost_usd=0.0, latency_ms=completion.latency_ms, raw={"error": completion.error}))
-            scores.append(0.0)
+            # Infrastructure failure: the candidate was never reached.
+            # Recorded with score=None, never averaged in as a zero.
+            db.add(EvalResult(
+                eval_run_id=run.id, task_id=task["id"], score=None, passed=None, cost_usd=0.0,
+                latency_ms=completion.latency_ms, raw={"error": completion.error, "infrastructure_failure": True},
+            ))
+            failed_tasks += 1
             continue
 
         call_cost = _estimate_call_cost(offering, db, completion.prompt_tokens, completion.completion_tokens) or 0.0
@@ -188,14 +204,29 @@ def run_evaluation(
         if kind == "judge":
             judge_prompt = module.build_judge_prompt(task, completion.text)
             judge_completion = judge_client.complete(system=scorers.JUDGE_SYSTEM_PROMPT, user=judge_prompt)
+            judge_failure = None
             if judge_completion.error:
-                result = scorers.ScoreResult(score=0.0, passed=False, detail={"error": f"judge_error: {judge_completion.error}"})
+                judge_failure = f"judge_error: {judge_completion.error}"
             else:
                 judge_cost = _estimate_call_cost(judge_offering, db, judge_completion.prompt_tokens, judge_completion.completion_tokens) or 0.0
                 total_spent += judge_cost
                 result = scorers.score_via_judge(judge_completion.text)
-                result.detail["candidate_answer"] = completion.text[:500]
-                result.detail["same_provider_as_candidate"] = judge_offering.provider_id == offering.provider_id
+                if result.detail.get("error") == "invalid_judge_response":
+                    judge_failure = "invalid_judge_response"
+            if judge_failure:
+                # The judge failed, not the candidate - the candidate's answer
+                # was never actually graded, so it is not scored either way.
+                db.add(EvalResult(
+                    eval_run_id=run.id, task_id=task["id"], score=None, passed=None, cost_usd=round(call_cost, 6),
+                    latency_ms=completion.latency_ms,
+                    raw={"error": judge_failure, "judge_failure": True, "candidate_answer": completion.text[:500]},
+                ))
+                failed_tasks += 1
+                if total_spent > max_run_budget_usd:
+                    break
+                continue
+            result.detail["candidate_answer"] = completion.text[:500]
+            result.detail["same_provider_as_candidate"] = judge_offering.provider_id == offering.provider_id
         else:
             result = _score_one_task(task_profile_key, module, task, completion)
 
@@ -218,6 +249,9 @@ def run_evaluation(
 
     interval = confidence_interval(scores)
     measurement_id = None
+    # n == 0 (every call failed) publishes NO measurement: the offering stays
+    # "not evaluated", exactly as if the run had never happened, and the
+    # EvalResult rows above remain the record of what failed and why.
     if interval.n > 0:
         evidence = EvidenceSource(
             type=EvidenceType.PLATFORM_EVAL.value,
@@ -231,11 +265,11 @@ def run_evaluation(
 
         measurement = Measurement(
             subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key="task_quality_score",
-            value={"raw": round(interval.mean, 4), "ci": [round(interval.lo, 4), round(interval.hi, 4)]},
+            value=_quality_value(interval, passes, failed_tasks),
             status=MeasurementStatus.SUPPORTED.value,
             context={"task_profile": f"{task_profile_key}@{task_profile_version}"},
-            evidence_id=evidence.id, confidence=min(1.0, interval.n / 10), sample_size=interval.n,
-            maturity="S3" if interval.n >= MIN_SAMPLES_FOR_S3 else "S2", observed_at=now,
+            evidence_id=evidence.id, confidence=min(1.0, interval.n / MIN_SAMPLES_FOR_S3), sample_size=interval.n,
+            maturity=maturity_for(interval.n), observed_at=now,
         )
         db.add(measurement)
         db.flush()
@@ -247,4 +281,23 @@ def run_evaluation(
         eval_run_id=run.id, task_profile=f"{task_profile_key}@{task_profile_version}", offering_id=offering.id,
         n_tasks=interval.n, mean_score=interval.mean, ci_low=interval.lo, ci_high=interval.hi,
         pass_rate=(passes / interval.n) if interval.n else 0.0, spent_usd=run.spent_usd, measurement_id=measurement_id,
+        failed_tasks=failed_tasks,
     )
+
+
+def _quality_value(interval, passes: int, failed_tasks: int) -> dict:
+    """The published task_quality_score value. `raw`/`ci` keep their
+    existing meaning (mean score, interval on it) so every reader stays
+    compatible; `n`, the pass rate with its own Wilson interval, and the
+    count of unscored (failed-call) tasks are added so a consumer can see
+    how much evidence stands behind the number."""
+    pass_lo, pass_hi = wilson_interval(passes / interval.n, interval.n)
+    return {
+        "raw": round(interval.mean, 4),
+        "ci": [round(interval.lo, 4), round(interval.hi, 4)],
+        "ci_method": "wilson",
+        "n": interval.n,
+        "pass_rate": round(passes / interval.n, 4),
+        "pass_ci": [round(pass_lo, 4), round(pass_hi, 4)],
+        "failed_calls": failed_tasks,
+    }

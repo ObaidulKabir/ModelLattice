@@ -82,7 +82,7 @@ def test_recommend_model_capability_weighted_requires_dimensions(mcp_db):
     from mcp_server.server import recommend_model
 
     _offering(mcp_db, "OpenAI", "gpt-test")
-    result = recommend_model("general@1", policy="capability_weighted")
+    result = recommend_model("structured-extraction@1", policy="capability_weighted")
     assert "error" in result
 
 
@@ -100,7 +100,7 @@ def test_recommend_model_capability_weighted_ranks_and_includes_connection(mcp_d
     mcp_db.commit()
 
     result = recommend_model(
-        "general@1", policy="capability_weighted", dimensions=[{"attribute_key": "intelligence_index", "weight": 1.0}],
+        "structured-extraction@1", policy="capability_weighted", dimensions=[{"attribute_key": "intelligence_index", "weight": 1.0}],
     )
     assert "error" not in result
     rec = result["recommendations"][0]

@@ -32,8 +32,50 @@ from app.services.ranking import (
     rank_sort_key,
 )
 from app.services.ranking import latest_measurement as _latest_measurement
+from app.services.variants import is_free_variant
 
 INELIGIBLE_LIFECYCLES = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
+
+# A quality evaluation older than this is flagged stale: model weights,
+# routing and prices can all change in that time (docs/reviews/2026-12-16-
+# quality-measurement-review.md, fix 5).
+STALE_EVAL_DAYS = 14
+
+
+@dataclasses.dataclass
+class QualityFields:
+    score: float | None = None
+    ci: tuple[float | None, float | None] = (None, None)
+    maturity: str | None = None
+    sample_size: int | None = None
+    eval_age_days: float | None = None
+    eval_stale: bool | None = None
+    measurement_id: uuid.UUID | None = None
+
+
+def quality_fields(quality_m: Measurement | None, now: dt.datetime | None = None) -> QualityFields:
+    """Everything a response says about one offering's quality, from its
+    task_quality_score measurement for the requested profile. Shared by
+    recommend and compare so the two never disagree."""
+    if quality_m is None or quality_m.status != MeasurementStatus.SUPPORTED.value:
+        return QualityFields()
+    value = quality_m.value or {}
+    ci = value.get("ci") or [None, None]
+    out = QualityFields(
+        score=value.get("raw"),
+        ci=(ci[0] if len(ci) > 0 else None, ci[1] if len(ci) > 1 else None),
+        maturity=quality_m.maturity,
+        sample_size=quality_m.sample_size,
+        measurement_id=quality_m.id,
+    )
+    if quality_m.observed_at:
+        observed = quality_m.observed_at
+        if observed.tzinfo is None:
+            observed = observed.replace(tzinfo=dt.timezone.utc)
+        now = now or dt.datetime.now(dt.timezone.utc)
+        out.eval_age_days = round((now - observed).total_seconds() / 86400, 1)
+        out.eval_stale = out.eval_age_days > STALE_EVAL_DAYS
+    return out
 
 
 @dataclasses.dataclass
@@ -52,6 +94,8 @@ class Candidate:
     why: list[str]
     capability_scores: list[DimensionScore] = dataclasses.field(default_factory=list)
     coverage: float | None = None
+    eval_stale: bool | None = None
+    is_free_variant: bool = False
 
 
 @dataclasses.dataclass
@@ -155,6 +199,7 @@ def build_recommendation(
     exclude_offering_ids: set[uuid.UUID] | None = None,
     dimensions: list[DimensionWeight] | None = None,
     mode: str = "relative",
+    include_free_variants: bool = False,
 ) -> RecommendResult:
     exclude_offering_ids = exclude_offering_ids or set()
 
@@ -194,37 +239,29 @@ def build_recommendation(
         p95_latency_ms = (latency_m.value or {}).get("raw") if latency_m else None
 
         reason = _check_hard_constraints(offering, constraints, cost_per_1k, p95_latency_ms)
+        if reason is None and not include_free_variants and is_free_variant(offering):
+            reason = "free variant: rate-limited and priced at $0, which skews cost ranking (set include_free_variants=true to include)"
         if reason:
             excluded.append(
                 Exclusion(offering=offering, provider_name=provider_name, model_name=model_name, reason=reason)
             )
             continue
 
-        quality_m = _latest_measurement(o_measurements, "task_quality_score", task_profile)
-        quality_score = None
-        quality_ci = (None, None)
-        maturity = None
-        sample_size = None
-        eval_age_days = None
+        q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
         evidence: list[str] = []
         why: list[str] = ["meets all hard constraints evaluated for this request"]
 
-        if quality_m and quality_m.status == MeasurementStatus.SUPPORTED.value:
-            quality_score = (quality_m.value or {}).get("raw")
-            ci = (quality_m.value or {}).get("ci") or [None, None]
-            quality_ci = (ci[0] if len(ci) > 0 else None, ci[1] if len(ci) > 1 else None)
-            maturity = quality_m.maturity
-            sample_size = quality_m.sample_size
-            if quality_m.observed_at:
-                observed = quality_m.observed_at
-                if observed.tzinfo is None:
-                    observed = observed.replace(tzinfo=dt.timezone.utc)
-                eval_age_days = round(
-                    (dt.datetime.now(dt.timezone.utc) - observed).total_seconds() / 86400, 1
+        if q.measurement_id is not None:
+            evidence.append(f"measurement:{q.measurement_id}")
+            if q.maturity != "S3":
+                why.append(
+                    f"quality from a small sample ({q.sample_size} tasks, maturity {q.maturity}); "
+                    "read the interval, not the point score"
                 )
-            evidence.append(f"measurement:{quality_m.id}")
+            if q.eval_stale:
+                why.append(f"quality evaluation is {q.eval_age_days} days old (stale: older than {STALE_EVAL_DAYS} days)")
         else:
-            why.append("no platform evaluation on file yet for this task profile (quality: unknown)")
+            why.append("no platform evaluation on file yet for this task profile (quality: not evaluated)")
 
         if cost_per_1k is not None:
             evidence.append(f"pricing:{offering.id}")
@@ -238,11 +275,13 @@ def build_recommendation(
                 model_name=model_name,
                 cost_per_1k_tasks_usd=cost_per_1k,
                 pricing_age_hours=pricing_age_hours,
-                quality_score=quality_score,
-                quality_ci=quality_ci,
-                quality_maturity=maturity,
-                quality_sample_size=sample_size,
-                eval_age_days=eval_age_days,
+                quality_score=q.score,
+                quality_ci=q.ci,
+                quality_maturity=q.maturity,
+                quality_sample_size=q.sample_size,
+                eval_age_days=q.eval_age_days,
+                eval_stale=q.eval_stale,
+                is_free_variant=is_free_variant(offering),
                 evidence=evidence,
                 why=why,
             )
@@ -341,17 +380,10 @@ def evaluate_offerings(
     for offering in offerings:
         cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id)
         o_measurements = by_offering.get(offering.id, [])
-        quality_m = _latest_measurement(o_measurements, "task_quality_score", task_profile)
-        quality_score = quality_ci = maturity = sample_size = eval_age_days = None
-        quality_ci = (None, None)
+        q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
         evidence: list[str] = []
-        if quality_m and quality_m.status == MeasurementStatus.SUPPORTED.value:
-            quality_score = (quality_m.value or {}).get("raw")
-            ci = (quality_m.value or {}).get("ci") or [None, None]
-            quality_ci = (ci[0] if len(ci) > 0 else None, ci[1] if len(ci) > 1 else None)
-            maturity = quality_m.maturity
-            sample_size = quality_m.sample_size
-            evidence.append(f"measurement:{quality_m.id}")
+        if q.measurement_id is not None:
+            evidence.append(f"measurement:{q.measurement_id}")
         if cost_per_1k is not None:
             evidence.append(f"pricing:{offering.id}")
 
@@ -362,11 +394,13 @@ def evaluate_offerings(
                 model_name=offering.model.canonical_name,
                 cost_per_1k_tasks_usd=cost_per_1k,
                 pricing_age_hours=pricing_age_hours,
-                quality_score=quality_score,
-                quality_ci=quality_ci,
-                quality_maturity=maturity,
-                quality_sample_size=sample_size,
-                eval_age_days=eval_age_days,
+                quality_score=q.score,
+                quality_ci=q.ci,
+                quality_maturity=q.maturity,
+                quality_sample_size=q.sample_size,
+                eval_age_days=q.eval_age_days,
+                eval_stale=q.eval_stale,
+                is_free_variant=is_free_variant(offering),
                 evidence=evidence,
                 why=[],
             )

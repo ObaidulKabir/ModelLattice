@@ -94,18 +94,23 @@ def validate_mode(mode: str) -> str:
 def latest_measurement(
     measurements: list[Measurement], attribute_key: str, task_profile: str | None
 ) -> Measurement | None:
-    """Newest row for the attribute, preferring one recorded for this task
-    profile, then a profile-less one, then anything. Measurements are
-    append-only history, so callers must never aggregate over all rows."""
+    """Newest row for the attribute recorded for this exact task profile,
+    else the newest profile-less row (an attribute that doesn't vary by
+    task, e.g. a provider-published latency or benchmark index), else None.
+
+    Never a row recorded for a DIFFERENT task profile: a score measured on
+    one kind of task is not evidence about another (docs/reviews/2026-12-16-
+    quality-measurement-review.md, fix 3). None means "not evaluated".
+    Measurements are append-only history, so callers must never aggregate
+    over all rows."""
     rows = [m for m in measurements if m.attribute_key == attribute_key]
     rows.sort(key=lambda m: m.observed_at or _EPOCH, reverse=True)
-    exact = [m for m in rows if (m.context or {}).get("task_profile") == task_profile]
-    if exact:
-        return exact[0]
+    if task_profile is not None:
+        exact = [m for m in rows if (m.context or {}).get("task_profile") == task_profile]
+        if exact:
+            return exact[0]
     generic = [m for m in rows if not (m.context or {}).get("task_profile")]
-    if generic:
-        return generic[0]
-    return rows[0] if rows else None
+    return generic[0] if generic else None
 
 
 def _numeric(m: Measurement | None) -> float | None:

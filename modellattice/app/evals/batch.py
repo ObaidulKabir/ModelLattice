@@ -32,8 +32,9 @@ from sqlalchemy.orm import Session, selectinload
 from app.evals.runner import BudgetExceededError, ModelClientProtocol, RunReport, run_evaluation
 from app.models.catalog import Offering, Provider
 from app.models.measurement import Measurement
-from app.models.types import OfferingLifecycle, SubjectType
+from app.models.types import MeasurementStatus, OfferingLifecycle, SubjectType
 from app.services.cost import _is_known_price, get_current_prices
+from app.services.variants import is_batch_variant, is_free_variant
 
 _RETIRED_LIFECYCLES = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
 
@@ -46,10 +47,14 @@ class BatchTarget:
 
 def _already_evaluated_offering_ids(db: Session, task_profile_key: str, task_profile_version: int) -> set[uuid.UUID]:
     profile = f"{task_profile_key}@{task_profile_version}"
+    # Only SUPPORTED rows count as coverage: a score withdrawn because it was
+    # built from failed provider calls (scripts/withdraw_failed_eval_scores.py)
+    # leaves the offering genuinely unevaluated, so it is selected again.
     rows = db.execute(
         select(Measurement).where(
             Measurement.subject_type == SubjectType.OFFERING.value,
             Measurement.attribute_key == "task_quality_score",
+            Measurement.status == MeasurementStatus.SUPPORTED.value,
         )
     ).scalars().all()
     return {m.subject_id for m in rows if (m.context or {}).get("task_profile") == profile}
@@ -86,7 +91,14 @@ def select_targets(
         .options(selectinload(Offering.provider), selectinload(Offering.model))
     ).scalars().all()
 
-    candidates = [o for o in offerings if o.id not in evaluated and o.id != exclude_offering_id]
+    # ':batch' variants 404 on chat completions (never evaluable); ':free'
+    # variants are rate-limited (the free-models-per-day 429s) and are left
+    # out of recommendations anyway (app/services/variants.py).
+    candidates = [
+        o for o in offerings
+        if o.id not in evaluated and o.id != exclude_offering_id
+        and not is_batch_variant(o) and not is_free_variant(o)
+    ]
 
     targets = []
     for o in candidates:

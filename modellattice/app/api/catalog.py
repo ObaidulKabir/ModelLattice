@@ -18,6 +18,7 @@ from app.services.alternatives import find_alternatives
 from app.services.cost import estimate_cost_per_1k_tasks, get_current_prices
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
 from app.services.recommender import evaluate_offerings
+from app.task_profiles import UnknownTaskProfile, validate_task_profile
 
 router = APIRouter(prefix="/v1", tags=["catalog"])
 
@@ -116,6 +117,10 @@ def compare_offerings(
     mode: str = Query(default="relative", description="relative (within these offerings) | absolute (percentile vs the whole catalog)"),
     db: Session = Depends(get_db),
 ):
+    try:
+        validate_task_profile(task_profile)
+    except UnknownTaskProfile as e:
+        raise HTTPException(status_code=422, detail=str(e))
     candidates = evaluate_offerings(db, offering_ids, task_profile)
     if not candidates:
         raise HTTPException(status_code=404, detail="no matching offerings found")
@@ -130,6 +135,12 @@ def compare_offerings(
                 "ci": list(c.quality_ci),
                 "maturity": c.quality_maturity,
                 "sample_size": c.quality_sample_size,
+                # Additive keys inside `quality` only - the top-level row
+                # shape stays exactly the legacy one.
+                "status": "evaluated" if c.quality_score is not None else "not_evaluated",
+                "eval_age_days": c.eval_age_days,
+                "eval_stale": c.eval_stale,
+                "is_free_variant": c.is_free_variant,
             },
             "evidence": c.evidence,
         }

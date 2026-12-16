@@ -94,7 +94,13 @@ def test_perfect_run_writes_results_and_measurement(db_session):
     assert measurement.status == "supported"
     assert measurement.context["task_profile"] == "structured-extraction@1"
     assert measurement.value["raw"] == pytest.approx(1.0)
-    assert measurement.maturity == "S3"  # 5 tasks >= MIN_SAMPLES_FOR_S3
+    # 5 of 5 is a smoke check, not an evaluation: S2, and a Wilson interval
+    # that stays honest about the small sample instead of collapsing to [1, 1].
+    assert measurement.maturity == "S2"
+    assert measurement.value["ci"][0] == pytest.approx(0.5655, abs=1e-3)
+    assert measurement.value["ci"][1] == pytest.approx(1.0)
+    assert measurement.value["n"] == 5 and measurement.value["pass_rate"] == pytest.approx(1.0)
+    assert measurement.value["failed_calls"] == 0
 
 
 def test_code_edit_run_against_real_subprocess_scoring(db_session):

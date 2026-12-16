@@ -38,7 +38,7 @@ def test_residency_constraint_excludes_non_matching_offering(client, db_session)
 
     resp = client.post(
         "/v1/recommend",
-        json={"task_profile": "demo@1", "policy": "balanced", "constraints": {"data_residency": ["EU"]}},
+        json={"task_profile": "structured-extraction@1", "policy": "balanced", "constraints": {"data_residency": ["EU"]}},
     )
     assert resp.status_code == 200
     body = resp.json()
@@ -58,12 +58,13 @@ def test_unknown_quality_does_not_exclude_candidate(client, db_session):
 
     resp = client.post(
         "/v1/recommend",
-        json={"task_profile": "demo@1", "policy": "quality_first", "constraints": {}},
+        json={"task_profile": "structured-extraction@1", "policy": "quality_first", "constraints": {}},
     )
     body = resp.json()
     rec = next(r for r in body["recommendations"] if r["offering_id"] == str(off.id))
     assert rec["quality"]["score"] is None
-    assert any("unknown" in w for w in rec["why"])
+    assert rec["quality"]["status"] == "not_evaluated"
+    assert any("not evaluated" in w for w in rec["why"])
 
 
 # --- capability_weighted policy ------------------------------------------------
@@ -83,7 +84,7 @@ def _score_offering(db, offering, key, value):
 
 
 def _recommend(client, **body):
-    return client.post("/v1/recommend", json={"task_profile": "demo@1", "constraints": {}, **body})
+    return client.post("/v1/recommend", json={"task_profile": "structured-extraction@1", "constraints": {}, **body})
 
 
 def test_capability_weighted_ranks_candidates_with_no_quality_data_at_all(client, db_session):

@@ -1,0 +1,190 @@
+# ModelLattice: measuring model quality
+
+Dec 16, 2026 · @Obaidul
+
+> Saved verbatim from the review as received. An implementation log with
+> what was confirmed, what changed and what remains open is at the end
+> ("Implementation status").
+
+## Summary and recommendation
+
+ModelLattice already measures quality per task type, but its published scores look more certain than they are. On 16 December 2026, 69 of 525 active offerings had a quality score for structured-extraction@1.
+
+Five problems limit how far Agent OS can rely on these scores:
+
+- Intervals built from 3 to 5 tasks often show a perfect score with no uncertainty.
+- Those small samples are rated maturity S3.
+- A task type with no data is answered with another task type's score.
+- Free variants rank first at a cost of $0.00.
+- The results shown were 20 days old, while the design plans weekly runs.
+
+Fix these first. Then grow the evaluations to the scale the MVP design sets: about 50 tasks per profile, 3 repeats, weekly. After that, add Agent OS's candidate models, a tier per task type and feedback from Agent OS quality gates.
+
+## Current state
+
+Quality measurement is designed and running, at a smaller scale than the MVP design sets. The live catalog holds 586 offerings, with 307 evaluation runs, 1,079 results and 4,898 measurements.
+
+| Area | Live, 16 December 2026 | MVP design (v0.2, section 9) |
+|---|---|---|
+| Task profiles | Task banks for 5 profiles in code | 5 profiles |
+| Tasks per profile | About 3 to 5 | About 50, each run at least 3 times |
+| Offerings scored | 69 of 525 on structured-extraction@1 | 40 to 60 priority offerings on every profile |
+| Result age | 20.2 days on the top recommendations | Weekly runs |
+
+Claude Haiku 5.5 and Claude Sonnet 5.5, likely Agent OS candidates, have no score. Model lines such as Haiku, Sonnet and Opus are linked as relationships, but no tier is published per task type.
+
+## Findings
+
+Seven findings, checked against the live API and the source code at commit 793a906. The first three can mislead a consumer today; the last is not yet confirmed.
+
+| Finding | Evidence | Effect on model choice |
+|---|---|---|
+| Intervals overstate certainty | A normal approximation over 3 to 5 task scores (app/evals/stats.py). 46 of the 69 scores have a zero-width interval | A model passing 3 of 3 tasks looks as proven as one passing 300 of 300 |
+| Maturity is overstated | All 69 scores are rated S3, though built from 3 to 5 tasks | A quick check cannot be told apart from a full evaluation |
+| Another task type's score is returned | The lookup falls back to any task profile's measurement (app/services/ranking.py, line 108). An unknown profile, no-such-profile@1, returns 69 S3 scores | A score measured on one kind of task is presented as another's |
+| Free variants rank first | 13 offerings are :free variants. The top quality-first result costs $0.00 | Free variants usually carry rate limits, and their cost skews comparisons |
+| Results are stale | The top recommendations show results 20.2 days old | Model and price changes in that time are not reflected |
+| Agent OS candidates are unscored | Claude Haiku 5.5 and Claude Sonnet 5.5 have no score on structured-extraction@1 | Agent OS cannot compare them on quality |
+| Failures may be scored as zero | 23 offerings score exactly 0.0 on structured-extraction@1. Not yet confirmed | If failed calls count as 0, the design rule that missing evidence is never a zero is broken |
+
+## Recommended changes
+
+Six fixes come first, in this order, because they correct what is published today. Five additions follow.
+
+### Fixes
+
+| # | Change | Where | Finding |
+|---|---|---|---|
+| 1 | Compute intervals with the Wilson score method for pass or fail results, and a bootstrap for graded scores. Return the task count | app/evals/stats.py | Intervals |
+| 2 | Set a minimum sample size for each maturity level, for example S3 only from 30 tasks | Maturity assignment | Maturity |
+| 3 | Return not_evaluated when the requested task profile has no measurement, and refuse unknown profiles | latest_measurement, app/services/ranking.py | Wrong task type |
+| 4 | Flag free variants and leave them out of rankings unless asked for | Recommender | Free variants |
+| 5 | Run evaluations weekly, and mark results older than 14 days as stale | Scheduler, freshness | Stale results |
+| 6 | Check how failed calls are scored; record them as failed runs, not zeros | Evaluation runner | Zero scores |
+
+### Additions
+
+| # | Change | Purpose |
+|---|---|---|
+| 7 | Grow each task bank to about 50 tasks, run 3 times each | Reach the sample size the design sets |
+| 8 | Add Agent OS's candidate models to the priority evaluation list | Score the models Agent OS chooses between |
+| 9 | Map Agent OS capabilities to existing profiles, such as research to rag_qa and brief writing to summarization; add a profile only where none fits | Reuse existing task banks |
+| 10 | Publish a tier per task profile, derived from score lower bounds, in /v1/compare and /v1/recommend | Replace the hand-set tiers Agent OS uses today |
+| 11 | Accept Agent OS gate results through /v1/feedback: offering, task profile, verdict and cost, without prompts or responses | Update scores from production outcomes |
+
+## Scoring and selection method
+
+Rank offerings by a lower confidence bound that stays honest for small samples, then choose by cost per accepted result. Judging follows the design: code checks where possible, otherwise a judge model from another developer, calibrated against human labels.
+
+### Confidence bound
+
+For pass or fail results, the 95% Wilson score interval gives these lower bounds for a perfect result. The current method gives 100% in every row.
+
+| Tasks passed | Wilson lower bound |
+|---|---|
+| 3 of 3 | 44% |
+| 5 of 5 | 57% |
+| 30 of 30 | 89% |
+| 50 of 50 | 93% |
+
+Graded scores, such as 0.8, need a pass threshold per task profile before they give a pass rate.
+
+### Selection rule
+
+First remove offerings whose lower bound is below the task's minimum. Then choose the lowest cost per accepted result: (call cost + checking cost) ÷ pass rate.
+
+Illustrative figures, with checking at $0.010 per attempt:
+
+| Offering | Call cost (USD) | Pass rate | Cost per accepted result (USD) |
+|---|---|---|---|
+| Better | 0.020 | 95% | 0.0316 |
+| Cheap | 0.005 | 40% | 0.0375 |
+
+The cheap offering's call costs a quarter as much, yet each accepted result costs 19% more. The formula assumes retries are independent and checks are reliable, and leaves out delay.
+
+## Delivery plan, risks and open decisions
+
+### Phases
+
+1. **Correct the published scores.** Fixes 1 to 6. Done when unknown task profiles return no score and every interval reflects its sample size.
+2. **Reach the designed scale.** Additions 7 and 8. Done when priority offerings, including Agent OS's candidates, hold S3 scores under the new thresholds.
+3. **Serve Agent OS.** Additions 9 and 10. Done when Agent OS selects using published quality instead of hand-set tiers.
+4. **Learn from production.** Addition 11. Done when scores update from Agent OS gate results. This depends on Agent OS quality gates, which are not running yet.
+
+### Risks
+
+| Risk | Response |
+|---|---|
+| Evaluation spend grows: 50 tasks × 3 repeats × 60 offerings is 9,000 calls per profile each week | Keep the weekly spend cap; evaluate priority offerings first |
+| Stricter intervals make most offerings look unproven at first | Show sample size and maturity so users see why |
+| A judge model favours certain styles | Use a judge from another developer; calibrate against human labels |
+| Models have seen the test examples | Keep task banks private and refresh them |
+| One tenant's feedback misleads others | Keep tenant feedback separate unless sharing is agreed |
+
+### Open decisions
+
+- [ ] Which Agent OS capabilities map to existing task profiles, and which need new ones?
+- [ ] What minimum pass rate does each task profile need?
+- [ ] What sample size should each maturity level require?
+- [ ] Should free variants appear in recommendations at all?
+- [ ] What weekly evaluation spend cap applies?
+- [ ] Should catalog reads require a key? They are open today, and the deployment reports itself as development.
+
+## Sources
+
+- ModelLattice overview: live catalog and evaluation counts, read 16 December 2026
+- ModelLattice API description, with responses from /v1/recommend, /v1/compare and /v1/offerings/{id}/regression
+- ModelLattice evidence page
+- ModelLattice Concept and MVP v0.2 and AI Model Intelligence Platform: Concept and Architecture Decisions v0.1, project documents
+- ModelLattice source code at commit 793a906: app/evals/stats.py and app/services/ranking.py
+
+---
+
+## Implementation status
+
+### Verification of the findings (2026-12-16, production + code at 793a906)
+
+All seven findings were confirmed. The seventh, marked "not yet confirmed",
+was the largest:
+
+| | Production measurements |
+|---|---|
+| Built entirely from failed provider calls, published as 0.0 / S3 | 108 |
+| Some failed calls averaged in as zeros | 18 |
+| Clean | 181 (56 distinct offerings) |
+
+The failures were HTTP 402 (out of credits), 429 (free-tier daily quota),
+404 (no endpoint, including `:batch` slugs) and timeouts, almost all from
+batch runs before the OpenRouter account had credits. Two problems not in
+the review were also found:
+
+- The batch target picker selected `:batch` slugs, which 404 on chat
+  completions.
+- Substitution relationships were inferred from pairs of these 0.0 scores,
+  so two models that were both rate-limited looked like substitutes.
+
+### Phase 1 (fixes 1-6): implemented
+
+| # | Status | Where | Notes |
+|---|---|---|---|
+| 1 | Done | `app/evals/stats.py` | Wilson for pass/fail and for graded means (conservative for [0,1] scores). A bootstrap was not used: on 3 identical scores it collapses to zero width. Values now carry `n`, `pass_rate`, `pass_ci`, `failed_calls` |
+| 2 | Done | `app/evals/stats.py::maturity_for` | S3 ≥ 30 scored tasks, S2 ≥ 1. All current runs become S2 |
+| 3 | Done | `app/services/ranking.py::latest_measurement`, `app/task_profiles.py` | No cross-profile fallback; unknown profiles get 422 (REST) or an error (MCP) |
+| 4 | Done | `app/services/recommender.py`, `app/services/variants.py` | `:free` excluded from `/v1/recommend` unless `include_free_variants`; `is_free_variant` on every result |
+| 5 | Partly done | `app/services/recommender.py` | `eval_stale` past 14 days. Weekly runs NOT scheduled: evals spend money and stay a deliberate action until decided |
+| 6 | Done | `app/evals/runner.py` | Failed calls and judge failures recorded with `score=None`; nothing published if nothing was scored |
+
+Correcting what was already published: `scripts/recompute_eval_scores.py`
+recomputes every platform-eval measurement from its `EvalResult` rows. It
+withdraws (status `not_evaluated`) the ones with no scored task, keeps the
+original value under `value.previous`, and removes and rebuilds substitution
+edges derived from changed scores.
+
+### Still open
+
+- The open decisions listed above. Phase 1 uses the review's suggested
+  values as defaults: S3 at 30, free variants excluded, stale after 14 days.
+- Ranking by the lower confidence bound and choosing by cost per accepted
+  result ("Scoring and selection method"). Not part of fixes 1-6; best done
+  together with addition 10.
+- Additions 7-11 (Phases 2-4).

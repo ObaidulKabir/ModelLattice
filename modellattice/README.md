@@ -287,7 +287,8 @@ app/evals/
                     for tool-use-agent, function-calling). Refuses to run
                     (NoLiveKeyError) rather than reuse an unrelated API
                     key already present in the environment.
-  stats.py          Confidence interval over an eval run's scores.
+  stats.py          95% Wilson interval over an eval run's scores, and
+                    maturity thresholds (S3 needs 30 scored tasks).
   runner.py         Ties it together per profile kind (text/code/tools/
                     judge): weekly + per-run budget caps (covering BOTH
                     the candidate's and, where used, the judge's call
@@ -314,7 +315,10 @@ scripts/
   scheduler_daemon.py  Long-running process wrapping app/scheduler.py -
                     run it as its own service, separate from the web app.
   run_eval.py        CLI to run a REAL evaluation against a live offering.
-tests/            pytest suite against an in-memory SQLite DB (218 tests).
+  recompute_eval_scores.py  One-off correction of scores published before
+                    the 2026-12-16 fixes (dry run unless --apply).
+docs/reviews/     Design reviews and their implementation status.
+tests/            pytest suite against an in-memory SQLite DB (240 tests).
 Dockerfile, .dockerignore, docker-compose.yml  Containerizes the app
   itself (postgres was already containerized) - an `app` service
   (migrations then uvicorn) and a profile-gated `scheduler` service, so
@@ -545,16 +549,82 @@ a full judge-scored *success* end-to-end was blocked by the OpenRouter
 account configured in this environment having no purchased credits -
 its free-tier daily quota was exhausted (`429:
 free-models-per-day`) and every paid model returned `402: Insufficient
-credits`. The system did exactly what it should: every failure was
-caught and recorded as real evidence (score 0.0 with the actual error
-preserved), never fabricated, and the judge-exclusion logic was still
-provably correct against this. The actual judge-grading mechanics
+credits`. **Correction (2026-12-16):** this paragraph originally called
+recording those failures as "score 0.0" correct. It was not: a call that
+never reached the model is missing evidence, and averaging it in as a
+zero broke the project's own rule that missing evidence is never a zero
+score. 108 of the 307 published production scores turned out to be
+exactly that. Fixed, and the affected scores corrected - see
+"Publishing only as much certainty as the evidence supports" below. The
+judge-exclusion logic itself was unaffected. The actual judge-grading mechanics
 (prompt construction, score parsing, `same_provider_as_candidate`) are
 unchanged, pre-existing code, already verified live in an earlier
 session; what's new here (self-judging guard, batch judge-threading,
 judge exclusion from selection) is covered by 9 new tests with a
 controlled fixture judge, including a full simulated judge-scored batch
 run.
+
+### Publishing only as much certainty as the evidence supports
+
+A review on 2026-12-16 ([docs/reviews/2026-12-16-quality-measurement-review.md](docs/reviews/2026-12-16-quality-measurement-review.md))
+found that published quality scores looked far more certain than their
+evidence. Checked against production, every finding held, and the one it
+marked "not yet confirmed" turned out to be the largest: **108 of 307
+published `task_quality_score` values were 0.0 scores built entirely from
+failed provider calls** (HTTP 402 out of credits, 429 rate limits, 404 on
+`:batch` slugs), rated S3. Phase 1 of the review (fixes 1-6) is now in place:
+
+- **Failed calls are failures, not zeros** (`app/evals/runner.py`). A
+  provider error, timeout or judge failure is recorded as an `EvalResult`
+  with `score=None` and `infrastructure_failure`/`judge_failure` in `raw`,
+  and left out of the sample. If nothing was scored, no measurement is
+  published at all. A model that was reached and answered badly (invalid
+  JSON, failing tests, wrong tool) still scores 0 - that is evidence.
+- **Wilson intervals** (`app/evals/stats.py`). 3 of 3 now publishes
+  [0.44, 1.0] instead of [1.0, 1.0]; 30 of 30 gives [0.89, 1.0]. Graded
+  scores use the same formula on the mean, which is conservative for any
+  [0, 1]-bounded score (variance can't exceed p(1-p)). The review
+  suggested a bootstrap there; a bootstrap of three identical scores
+  collapses to zero width, the exact failure being fixed. Each value now
+  also carries `n`, `pass_rate`, `pass_ci` and `failed_calls`.
+- **Maturity thresholds**: S3 needs 30 scored tasks, S2 at least 1. Every
+  current 3-5 task run is therefore S2 until the task banks grow
+  (review addition 7).
+- **No cross-profile fallback** (`app/services/ranking.py::latest_measurement`):
+  quality for a profile with no measurement is `not_evaluated`, never
+  another profile's score. Unknown profiles are refused with 422 by
+  `/v1/recommend` and `/v1/compare`, and with an error by the MCP tools
+  (`app/task_profiles.py`).
+- **Free variants** (`:free`) are left out of `/v1/recommend` - listed
+  under `excluded` with the reason - unless `include_free_variants: true`.
+  Every recommendation carries `is_free_variant`.
+- **Stale results**: `freshness.eval_stale` is true past 14 days, with a
+  line in `why`. Weekly re-evaluation itself is NOT scheduled: evals spend
+  real money and stay a deliberate action (see the scheduler note above).
+  Whether to automate them is an open decision in the review.
+- Quality now always says how much stands behind it: `quality.sample_size`
+  and `quality.status` (`evaluated` / `not_evaluated`), and a `why` line
+  for any score below S3.
+- The batch runner no longer picks `:batch` slugs (they 404 on chat
+  completions) or `:free` slugs, and a withdrawn score doesn't count as
+  coverage.
+
+**Correcting scores already published.** `scripts/recompute_eval_scores.py`
+recomputes every platform-eval measurement from its own `EvalResult`
+rows under the rules above. A measurement with no scored task is
+withdrawn: status `not_evaluated`, `raw` null. Substitution edges
+inferred from a changed score are removed and rebuilt from corrected data
+(`--reinfer`). The value as originally published is kept under
+`value.previous`. It's a dry run by default:
+
+```
+python -m scripts.recompute_eval_scores                    # report only
+python -m scripts.recompute_eval_scores --apply --reinfer  # write
+```
+
+Locally it withdrew 24 of 39 scores and corrected 3 more that mixed in
+failed calls. It skipped the 3 `seed.py` demo fixtures, which aren't
+platform evals.
 
 ### Keeping the MCP server honest about what it can do
 

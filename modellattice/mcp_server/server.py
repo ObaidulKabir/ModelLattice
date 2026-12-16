@@ -21,6 +21,7 @@ from app.schemas.recommend import Constraints
 from app.services.cost import estimate_cost_per_1k_tasks
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation, evaluate_offerings
+from app.task_profiles import UnknownTaskProfile, validate_task_profile
 
 
 def _connection_dict(provider_name: str, provider_model_name: str) -> dict | None:
@@ -120,9 +121,18 @@ def recommend_model(
     current_offering_id: str | None = None,
     dimensions: list[dict] | None = None,
     mode: str = "relative",
+    include_free_variants: bool = False,
 ) -> dict:
     """Get a ranked, explainable model recommendation for a task, under
-    the given constraints. Mirrors POST /v1/recommend, including
+    the given constraints. `task_profile` must be one of the measured
+    profiles (structured-extraction@1, code-edit@1, tool-use-agent@1,
+    rag-qa@1, summarization@1); any other returns an error rather than a
+    different profile's scores. Quality comes with `ci_low`/`ci_high`
+    (95% Wilson), `sample_size` and `maturity` (S3 needs 30+ scored
+    tasks; smaller samples are S2) - read the interval, not just the
+    score - plus `eval_age_days`/`eval_stale` (stale after 14 days).
+    ':free' variants are excluded (listed under `excluded`) unless
+    `include_free_variants` is true. Mirrors POST /v1/recommend, including
     policy="capability_weighted": pass `dimensions` as
     `[{"attribute_key": "intelligence_index", "weight": 2.0}, ...]`
     (a rankable UMIM dimension, or "cost_per_1k_tasks_usd"/
@@ -132,6 +142,10 @@ def recommend_model(
     `connection`: what a caller needs to call that offering's provider
     DIRECTLY with its OWN API key - ModelLattice never makes the call
     itself (see app/connection_registry.py)."""
+    try:
+        validate_task_profile(task_profile, allow_none=False)
+    except UnknownTaskProfile as e:
+        return {"error": str(e)}
     db = SessionLocal()
     try:
         constraints = Constraints(
@@ -155,7 +169,10 @@ def recommend_model(
                 return {"error": str(e)}
             weights = [DimensionWeight(d["attribute_key"], d.get("weight", 1.0)) for d in dimensions]
 
-        result = build_recommendation(db, task_profile, policy, constraints, exclude, dimensions=weights, mode=mode)
+        result = build_recommendation(
+            db, task_profile, policy, constraints, exclude, dimensions=weights, mode=mode,
+            include_free_variants=include_free_variants,
+        )
 
         log = RecommendationLog(
             request={
@@ -181,7 +198,14 @@ def recommend_model(
                     "model_name": c.model_name,
                     "est_cost_per_1k_tasks_usd": c.cost_per_1k_tasks_usd,
                     "quality_score": c.quality_score,
+                    "ci_low": c.quality_ci[0],
+                    "ci_high": c.quality_ci[1],
+                    "sample_size": c.quality_sample_size,
                     "maturity": c.quality_maturity,
+                    "quality_status": "evaluated" if c.quality_score is not None else "not_evaluated",
+                    "eval_age_days": c.eval_age_days,
+                    "eval_stale": c.eval_stale,
+                    "is_free_variant": c.is_free_variant,
                     "why": c.why,
                     "evidence": c.evidence,
                     "connection": _connection_dict(c.provider_name, c.offering.provider_model_name),
@@ -217,7 +241,13 @@ def compare_models(
     whole catalog) - adds `rank`/`composite_score`/`coverage`/
     `capability_scores` to each result. Each result also carries
     `connection`: what a caller needs to call that offering's provider
-    DIRECTLY with its OWN API key (see app/connection_registry.py)."""
+    DIRECTLY with its OWN API key (see app/connection_registry.py).
+    `task_profile`, when given, must be a measured profile (see
+    recommend_model); quality is never borrowed from another profile."""
+    try:
+        validate_task_profile(task_profile)
+    except UnknownTaskProfile as e:
+        return [{"error": str(e)}]
     db = SessionLocal()
     try:
         ids = [uuid.UUID(x) for x in offering_ids]
@@ -232,6 +262,13 @@ def compare_models(
                 "model_name": c.model_name,
                 "est_cost_per_1k_tasks_usd": c.cost_per_1k_tasks_usd,
                 "quality_score": c.quality_score,
+                "ci_low": c.quality_ci[0],
+                "ci_high": c.quality_ci[1],
+                "sample_size": c.quality_sample_size,
+                "maturity": c.quality_maturity,
+                "eval_age_days": c.eval_age_days,
+                "eval_stale": c.eval_stale,
+                "is_free_variant": c.is_free_variant,
                 "evidence": c.evidence,
                 "connection": _connection_dict(c.provider_name, c.offering.provider_model_name),
             }

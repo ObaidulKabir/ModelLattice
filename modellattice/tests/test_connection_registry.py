@@ -67,7 +67,7 @@ def test_recommend_response_includes_connection_for_a_known_provider(client, db_
     db_session.add(Deployment(offering_id=o.id, region="us-east", data_residency="US"))
     db_session.commit()
 
-    resp = client.post("/v1/recommend", json={"task_profile": "general@1", "policy": "cost_first"})
+    resp = client.post("/v1/recommend", json={"task_profile": "structured-extraction@1", "policy": "cost_first"})
     assert resp.status_code == 200
     recs = resp.json()["recommendations"]
     assert len(recs) == 1
@@ -83,7 +83,7 @@ def test_recommend_response_connection_is_null_for_an_unmapped_provider(client, 
     db_session.add(Deployment(offering_id=o.id, region="us-east", data_residency="US"))
     db_session.commit()
 
-    resp = client.post("/v1/recommend", json={"task_profile": "general@1", "policy": "cost_first"})
+    resp = client.post("/v1/recommend", json={"task_profile": "structured-extraction@1", "policy": "cost_first"})
     assert resp.status_code == 200
     recs = resp.json()["recommendations"]
     assert recs[0]["connection"] is None

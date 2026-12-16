@@ -33,6 +33,13 @@ class RecommendRequest(BaseModel):
         description="relative (normalized within the candidates) | absolute (percentile vs the whole catalog); only used by capability_weighted",
     )
     constraints: Constraints = Field(default_factory=Constraints)
+    include_free_variants: bool = Field(
+        default=False,
+        description=(
+            "include ':free' variants in the ranking. Off by default: free variants are rate-limited "
+            "and their $0 cost skews every cost comparison; they are listed under `excluded` instead"
+        ),
+    )
     current_offering: uuid.UUID | None = None
     tenant_id: str | None = None
 
@@ -40,6 +47,7 @@ class RecommendRequest(BaseModel):
 class Freshness(BaseModel):
     pricing_age_hours: float | None = None
     eval_age_days: float | None = None
+    eval_stale: bool | None = None  # true when the quality evaluation is older than STALE_EVAL_DAYS; null = no evaluation
 
 
 class QualityEstimate(BaseModel):
@@ -47,6 +55,8 @@ class QualityEstimate(BaseModel):
     ci_low: float | None = None
     ci_high: float | None = None
     maturity: str | None = None
+    sample_size: int | None = None  # scored tasks behind the estimate - read ci/maturity with this
+    status: str = "not_evaluated"  # "evaluated" | "not_evaluated" - never a zero score for missing evidence
 
 
 class DimensionScoreOut(BaseModel):
@@ -80,6 +90,7 @@ class Recommendation(BaseModel):
     capability_scores: list[DimensionScoreOut] = Field(default_factory=list)
     coverage: float | None = None  # share of requested dimension weight with evidence (capability_weighted only)
     connection: ConnectionOut | None = None
+    is_free_variant: bool = False
 
 
 class Exclusion(BaseModel):

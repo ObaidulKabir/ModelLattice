@@ -26,12 +26,17 @@ from app.schemas.recommend import (
 )
 from app.services.ranking import DimensionWeight, RankingError, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation
+from app.task_profiles import UnknownTaskProfile, validate_task_profile
 
 router = APIRouter(prefix="/v1", tags=["recommend"])
 
 
 @router.post("/recommend", response_model=RecommendResponse)
 def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
+    try:
+        validate_task_profile(req.task_profile, allow_none=False)
+    except UnknownTaskProfile as e:
+        raise HTTPException(status_code=422, detail=str(e))
     exclude = {req.current_offering} if req.current_offering else set()
 
     dimensions = None
@@ -54,6 +59,7 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
         exclude_offering_ids=exclude,
         dimensions=dimensions,
         mode=req.mode,
+        include_free_variants=req.include_free_variants,
     )
 
     recs = []
@@ -78,10 +84,15 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                     ci_low=c.quality_ci[0],
                     ci_high=c.quality_ci[1],
                     maturity=c.quality_maturity,
+                    sample_size=c.quality_sample_size,
+                    status="evaluated" if c.quality_score is not None else "not_evaluated",
                 ),
                 why=c.why,
                 evidence=c.evidence,
-                freshness=Freshness(pricing_age_hours=c.pricing_age_hours, eval_age_days=c.eval_age_days),
+                freshness=Freshness(
+                    pricing_age_hours=c.pricing_age_hours, eval_age_days=c.eval_age_days, eval_stale=c.eval_stale,
+                ),
+                is_free_variant=c.is_free_variant,
                 capability_scores=[
                     DimensionScoreOut(attribute_key=s.attribute_key, raw_value=s.raw_value, normalized_score=s.normalized_score)
                     for s in c.capability_scores
