@@ -180,6 +180,13 @@ withdraws (status `not_evaluated`) the ones with no scored task, keeps the
 original value under `value.previous`, and removes and rebuilds substitution
 edges derived from changed scores.
 
+Found while rolling the correction out to production: relationship
+inference (`app/relationships/infer.py`) had been failing on every
+scheduler run since 2026-11-26 with `MultipleResultsFound`, which the
+scheduler logged and swallowed. The upsert keyed substitution edges on the
+offering pair alone, although they are per task profile. It is now keyed
+on the task profile as well, and each insert is flushed.
+
 ### Still open
 
 - The open decisions listed above. Phase 1 uses the review's suggested

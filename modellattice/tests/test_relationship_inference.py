@@ -136,6 +136,28 @@ def test_substitution_derived_from_close_scores(db_session):
     assert rel.confidence > 0
 
 
+def test_substitution_is_one_edge_per_task_profile_and_reruns_cleanly(db_session):
+    """Regression: the upsert was keyed on the offering pair only, so the
+    same pair close on two profiles got two rows in one run (no autoflush),
+    and every later run crashed with MultipleResultsFound - which the
+    scheduler swallowed for three weeks in production."""
+    dev = _provider_and_models(db_session)
+    host = Provider(name="SomeHost", type="host")
+    db_session.add(host)
+    db_session.flush()
+    off_a = _offering_for(db_session, _model(db_session, dev, "Model A"), host, "a/model-a")
+    off_b = _offering_for(db_session, _model(db_session, dev, "Model B"), host, "b/model-b")
+    for profile in ("structured-extraction@1", "code-edit@1"):
+        _quality_measurement(db_session, off_a, 0.90, profile)
+        _quality_measurement(db_session, off_b, 0.92, profile)
+    db_session.commit()
+
+    assert infer_substitution_from_evidence(db_session).substitution_edges_written == 2
+    assert infer_substitution_from_evidence(db_session).substitution_edges_written == 0  # no crash, no new rows
+    rels = db_session.execute(select(Relationship)).scalars().all()
+    assert sorted(r.conditions["task_categories"][0] for r in rels) == ["code-edit@1", "structured-extraction@1"]
+
+
 def test_substitution_not_created_when_scores_too_far_apart(db_session):
     dev = _provider_and_models(db_session)
     host = Provider(name="SomeHost", type="host")

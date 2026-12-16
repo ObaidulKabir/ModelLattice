@@ -81,12 +81,21 @@ def _upsert_relationship(
     inference method here relates two entities of the same kind
     (model<->model for naming tiers, offering<->offering for evidence-
     derived substitution, since that's what Measurement.subject_id is
-    keyed on)."""
-    existing = db.execute(
+    keyed on).
+
+    Keyed on (type, source, target, conditions): a substitution edge is
+    per task profile (conditions.task_categories), so the same offering
+    pair compared on two profiles is two edges. Keying on the pair alone
+    let the first run insert both (no autoflush between them) and made
+    every later run fail with MultipleResultsFound - silently, inside the
+    scheduler, from 2026-11-26 until fixed on 2026-12-16. Each insert is
+    flushed so a later lookup in the same run sees it."""
+    candidates = db.execute(
         select(Relationship).where(
             Relationship.type == rel_type, Relationship.source_id == source_id, Relationship.target_id == target_id,
         )
-    ).scalar_one_or_none()
+    ).scalars().all()
+    existing = next((r for r in candidates if (r.conditions or {}) == (conditions or {})), None)
     if existing:
         existing.forward_profile = forward_profile
         existing.reverse_profile = reverse_profile
@@ -103,6 +112,7 @@ def _upsert_relationship(
             evidence_ids=evidence_ids, confidence=confidence,
         )
     )
+    db.flush()
     return True
 
 
