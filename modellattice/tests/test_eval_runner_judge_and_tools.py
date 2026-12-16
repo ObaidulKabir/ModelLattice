@@ -19,13 +19,25 @@ from app.models.pricing import PricePoint
 from app.models.types import PriceType
 
 
+
+def _developer(db, slug):
+    """The developer an OpenRouter-style slug names ("vendor/model" -> vendor),
+    distinct from the host - so judge/candidate developer checks are realistic."""
+    name = slug.split("/", 1)[0] if "/" in slug else slug
+    dev = db.execute(select(Provider).where(Provider.name == f"dev:{name}")).scalar_one_or_none()
+    if dev is None:
+        dev = Provider(name=f"dev:{name}", type="developer")
+        db.add(dev)
+        db.flush()
+    return dev
+
 def _make_offering(db, name="test/model") -> Offering:
     provider = db.execute(select(Provider).where(Provider.name == "OpenRouter")).scalar_one_or_none()
     if provider is None:
         provider = Provider(name="OpenRouter", type="host")
         db.add(provider)
         db.flush()
-    model = Model(family=name, developer_id=provider.id, modalities=["text"])
+    model = Model(family=name, developer_id=_developer(db, name).id, modalities=["text"])
     db.add(model)
     db.flush()
     offering = Offering(model_id=model.id, provider_id=provider.id, provider_model_name=name)
@@ -114,16 +126,22 @@ def test_summarization_with_judge(db_session):
     assert report.mean_score == pytest.approx(0.75)
 
 
-def test_same_provider_judge_is_flagged_not_blocked(db_session):
+def test_same_host_different_developer_judge_is_allowed_and_flagged_false(db_session):
+    """Both offerings are hosted by OpenRouter; what matters is the developer.
+    The old flag compared the host and was true for every OpenRouter pair."""
     offering = _make_offering(db_session, "candidate/model")
-    # Same provider row (OpenRouter) reused for both candidate and judge -
-    # allowed, but recorded so it's visible that cross-provider grading
-    # ("where possible", v0.2 Section 9) didn't happen here.
-    judge_offering = _make_offering(db_session, "same-provider/judge-model")
-    judge = JudgeClient(score=0.5)
-
+    judge_offering = _make_offering(db_session, "otherdev/judge-model")
     report = runner_module.run_evaluation(
-        db_session, offering, "rag-qa", 1, CandidateClient(), judge_client=judge, judge_offering=judge_offering,
+        db_session, offering, "rag-qa", 1, CandidateClient(), judge_client=JudgeClient(score=0.5), judge_offering=judge_offering,
     )
     results = db_session.execute(select(EvalResult).where(EvalResult.eval_run_id == report.eval_run_id)).scalars().all()
-    assert all(r.raw.get("same_provider_as_candidate") is True for r in results)
+    assert results and all(r.raw.get("same_developer_as_candidate") is False for r in results)
+
+
+def test_a_judge_from_the_candidates_own_developer_is_refused(db_session):
+    offering = _make_offering(db_session, "acme/candidate")
+    judge_offering = _make_offering(db_session, "acme/bigger-judge")
+    with pytest.raises(runner_module.JudgeRequiredError, match="same developer"):
+        runner_module.run_evaluation(
+            db_session, offering, "rag-qa", 1, CandidateClient(), judge_client=JudgeClient(score=1.0), judge_offering=judge_offering,
+        )

@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.evals.banks import PROFILE_KINDS, UnknownTaskBankError, load_bank
 from app.evals.batch import BatchTarget, run_batch, select_priority_targets, select_targets
+from app.evals.runner import same_developer
 from app.evals.priority import PRIORITY_SETS
 from app.models.catalog import Offering
 from app.models.eval_job import (
@@ -42,10 +43,12 @@ logger = logging.getLogger("modellattice.evals.jobs")
 
 ALL_PROFILES = ["structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization"]
 JUDGE_PROFILES = {p for p, kind in PROFILE_KINDS.items() if kind == "judge"}
-DEFAULT_JUDGE = "google/gemini-3.8-flash"
+# From a developer none of the Agent OS candidates come from (OpenAI, Google,
+# Anthropic) - chosen 2026-12-17. The runner refuses a same-developer judge.
+DEFAULT_JUDGE = "qwen/qwen4-max"
 DEFAULT_PARAMS = {
     "priority_set": "agent-os", "profiles": ALL_PROFILES, "version": 2, "repeats": 3,
-    "judge": DEFAULT_JUDGE, "max_run_budget_usd": 10.0, "max_total_budget_usd": 50.0, "limit": 50,
+    "judge": DEFAULT_JUDGE, "max_run_budget_usd": 10.0, "max_total_budget_usd": 20.0, "limit": 50,
 }
 
 ClientFactory = typing.Callable[[Offering], typing.Any]
@@ -109,15 +112,28 @@ def _offering_by_name(db: Session, name: str) -> Offering | None:
 
 
 def _targets_for(db: Session, params: dict, profile: str, judge: Offering | None) -> tuple[list[BatchTarget], list[tuple[str, str]]]:
-    exclude = judge.id if (judge is not None and profile in JUDGE_PROFILES) else None
+    uses_judge = judge is not None and profile in JUDGE_PROFILES
+    exclude = judge.id if uses_judge else None
     if params.get("priority_set"):
         sel = select_priority_targets(db, params["priority_set"], profile, params["version"], exclude_offering_id=exclude)
+        targets, skipped = sel.targets, sel.skipped
         only = set(params.get("offerings") or [])
-        if not only:
-            return sel.targets, sel.skipped
-        return ([t for t in sel.targets if t.offering.provider_model_name in only],
-                [s for s in sel.skipped if s[0] in only])
-    return select_targets(db, profile, params["version"], params["limit"], exclude_offering_id=exclude), []
+        if only:
+            targets = [t for t in targets if t.offering.provider_model_name in only]
+            skipped = [s for s in skipped if s[0] in only]
+    else:
+        targets, skipped = select_targets(db, profile, params["version"], params["limit"], exclude_offering_id=exclude), []
+    if uses_judge:
+        # A candidate from the judge's own developer is skipped, not judged:
+        # runner.run_evaluation would refuse it anyway.
+        kept = []
+        for t in targets:
+            if same_developer(judge, t.offering):
+                skipped.append((t.offering.provider_model_name, f"same developer as the judge ({judge.provider_model_name}) - choose a judge from another developer"))
+            else:
+                kept.append(t)
+        targets = kept
+    return targets, skipped
 
 
 # --- preview and cost estimate -------------------------------------------------

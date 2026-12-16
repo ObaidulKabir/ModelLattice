@@ -35,13 +35,25 @@ class FixtureModelClient:
         raise AssertionError("fixture client received an unrecognized prompt")
 
 
+
+def _developer(db, slug):
+    """The developer an OpenRouter-style slug names ("vendor/model" -> vendor),
+    distinct from the host - so judge/candidate developer checks are realistic."""
+    name = slug.split("/", 1)[0] if "/" in slug else slug
+    dev = db.execute(select(Provider).where(Provider.name == f"dev:{name}")).scalar_one_or_none()
+    if dev is None:
+        dev = Provider(name=f"dev:{name}", type="developer")
+        db.add(dev)
+        db.flush()
+    return dev
+
 def _offering(db, slug, input_price=None, output_price=None, state=PriceState.KNOWN.value, lifecycle=OfferingLifecycle.GENERALLY_AVAILABLE.value, provider_name="OpenRouter"):
     provider = db.execute(select(Provider).where(Provider.name == provider_name)).scalar_one_or_none()
     if provider is None:
         provider = Provider(name=provider_name, type="host")
         db.add(provider)
         db.flush()
-    model = Model(family=slug, developer_id=provider.id, modalities=["text"])
+    model = Model(family=slug, developer_id=_developer(db, slug).id, modalities=["text"])
     db.add(model)
     db.flush()
     o = Offering(model_id=model.id, provider_id=provider.id, provider_model_name=slug, lifecycle=lifecycle)
@@ -210,7 +222,7 @@ class _RagQaFixtureClient:
 
 
 def test_select_targets_excludes_the_judge_offering(db_session):
-    judge = _offering(db_session, "a/judge", 1.0, 1.0)
+    judge = _offering(db_session, "judgeco/judge", 1.0, 1.0)
     candidate = _offering(db_session, "a/candidate", 0.5, 0.5)  # cheaper - would rank first if not excluded
 
     targets = select_targets(db_session, "rag-qa", 1, limit=10, exclude_offering_id=judge.id)
@@ -218,7 +230,7 @@ def test_select_targets_excludes_the_judge_offering(db_session):
 
 
 def test_run_batch_threads_the_same_judge_through_every_candidate(db_session):
-    judge = _offering(db_session, "a/judge", 1.0, 1.0)
+    judge = _offering(db_session, "judgeco/judge", 1.0, 1.0)
     candidates = [_offering(db_session, f"a/candidate-{i}", 0.5, 0.5) for i in range(2)]
 
     targets = select_targets(db_session, "rag-qa", 1, limit=10, exclude_offering_id=judge.id)
@@ -240,7 +252,7 @@ def test_run_batch_never_evaluates_the_judge_even_if_present_in_targets(db_sessi
     """Defensive check inside run_batch itself - select_targets should
     already exclude the judge, but run_batch must never evaluate it even
     if a caller passes it in anyway."""
-    judge = _offering(db_session, "a/judge", 1.0, 1.0)
+    judge = _offering(db_session, "judgeco/judge", 1.0, 1.0)
     candidate = _offering(db_session, "a/candidate", 0.5, 0.5)
 
     targets = select_targets(db_session, "rag-qa", 1, limit=10)  # no exclude - judge IS in the pool

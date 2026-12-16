@@ -122,21 +122,24 @@ def _coverage(db: Session, priority_set: str, version: int) -> list[dict]:
     return out
 
 
-def _page(request: Request, db: Session, cookie: str, form_params: dict | None = None, preview=None, error: str | None = None):
+def _page(
+    request: Request, db: Session, cookie: str, form_params: dict | None = None, preview=None, error: str | None = None,
+    confirm: bool = False, credit: dict | None = None,
+):
     sched = get_schedule(db)
     params = form_params or dict(DEFAULT_PARAMS)
     jobs = db.execute(select(EvalJob).order_by(EvalJob.requested_at.desc()).limit(25)).scalars().all()
     running = next((j for j in jobs if j.status == JOB_RUNNING), None)
     ctx = {
         "csrf": admin_auth.csrf_token(cookie),
-        "credit": openrouter_credit(),
+        "credit": credit if credit is not None else openrouter_credit(),
         "weekly_spent": get_weekly_spent(db), "weekly_cap": get_settings().eval_weekly_budget_usd,
         "schedule": sched, "next_run": next_scheduled_run(sched),
         "running": running, "jobs": jobs,
         "banks": _bank_status(db, int(params.get("version") or 2)),
         "coverage": _coverage(db, params.get("priority_set") or "agent-os", int(params.get("version") or 2)),
         "profiles": ALL_PROFILES, "judge_profiles": JUDGE_PROFILES, "priority_sets": sorted(PRIORITY_SETS),
-        "params": params, "preview": preview, "stale_days": STALE_EVAL_DAYS,
+        "params": params, "preview": preview, "confirm": confirm, "stale_days": STALE_EVAL_DAYS,
         "priority_members": PRIORITY_SETS.get(params.get("priority_set") or "agent-os", []),
         "msg": request.query_params.get("msg"), "err": error or request.query_params.get("err"),
         "now": dt.datetime.now(dt.timezone.utc),
@@ -159,15 +162,29 @@ async def evals_preview(request: Request, db: Session = Depends(get_db), cookie:
     return _page(request, db, cookie, form_params=params, preview=preview_job(db, params))
 
 
-@router.post("/evals/run")
+@router.post("/evals/run", response_class=HTMLResponse)
 async def evals_run(request: Request, db: Session = Depends(get_db), cookie: str = Depends(admin_auth.require_admin)):
+    """Two steps, both server-side. Queue job -> a confirmation panel showing
+    exactly what will run, its estimated cost and the cap against remaining
+    credit, with the form values kept. Confirm and queue -> the job row.
+    A refusal re-renders the page with everything the admin entered."""
     data = await _form(request, cookie)
-    if data.get("confirm_spend") != "yes":
-        return _redirect(err="Tick 'I confirm this job may spend up to the total cap' to queue a job.")
+    confirmed = data.pop("confirmed", None) == "yes"
     try:
-        job = enqueue_job(db, {k: v for k, v in data.items() if k != "confirm_spend"}, trigger="manual", requested_by=_requester(request))
+        params = normalize_params(data)
     except JobParamsError as e:
-        return _redirect(err=str(e))
+        return _page(request, db, cookie, form_params=data, error=str(e))
+    credit = openrouter_credit()
+    remaining = (credit or {}).get("limit_remaining")
+    over_credit = remaining is not None and remaining < params["max_total_budget_usd"]
+    if not confirmed or over_credit:
+        error = (
+            f"Total cap ${params['max_total_budget_usd']:.2f} is more than the ${remaining:.2f} OpenRouter credit left - "
+            "lower Max total (or add credit) and queue again."
+        ) if over_credit else None
+        return _page(request, db, cookie, form_params=params, preview=preview_job(db, params),
+                     confirm=not over_credit, error=error, credit=credit)
+    job = enqueue_job(db, params, trigger="manual", requested_by=_requester(request))
     return _redirect(msg=f"Job {str(job.id)[:8]} queued. The scheduler service picks it up within a minute.")
 
 

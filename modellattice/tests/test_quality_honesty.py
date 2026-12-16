@@ -28,13 +28,25 @@ from app.services.ranking import latest_measurement
 NOW = dt.datetime.now(dt.timezone.utc)
 
 
+
+def _developer(db, slug):
+    """The developer an OpenRouter-style slug names ("vendor/model" -> vendor),
+    distinct from the host - so judge/candidate developer checks are realistic."""
+    name = slug.split("/", 1)[0] if "/" in slug else slug
+    dev = db.execute(select(Provider).where(Provider.name == f"dev:{name}")).scalar_one_or_none()
+    if dev is None:
+        dev = Provider(name=f"dev:{name}", type="developer")
+        db.add(dev)
+        db.flush()
+    return dev
+
 def _offering(db, name="test/model", provider_name="OpenRouter", price=1.0) -> Offering:
     provider = db.execute(select(Provider).where(Provider.name == provider_name)).scalar_one_or_none()
     if provider is None:
         provider = Provider(name=provider_name, type="host")
         db.add(provider)
         db.flush()
-    model = Model(family=f"family {name}", developer_id=provider.id, modalities=["text"])
+    model = Model(family=f"family {name}", developer_id=_developer(db, name).id, modalities=["text"])
     db.add(model)
     db.flush()
     o = Offering(model_id=model.id, provider_id=provider.id, provider_model_name=name)

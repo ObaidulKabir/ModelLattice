@@ -29,7 +29,30 @@
 <div class="sub">Jobs are run by the scheduler service, never by this page. Weekly cap and per-run caps apply to every job.</div>
 {% if msg %}<div class="notice ok">{{ msg }}</div>{% endif %}
 {% if err %}<div class="notice err">{{ err }}</div>{% endif %}
-
+{% if confirm %}
+<div id="confirm" class="notice ok" style="border:1px solid var(--teal);">
+  <b>Confirm this job.</b> It runs
+  {% if params.offerings %}<span class="mono">{{ params.offerings|join(", ") }}</span>{% else %}every model in <b>{{ params.priority_set }}</b>{% endif %}
+  on {{ params.profiles|join(", ") }} (bank v{{ params.version }}, {{ params.repeats }} repeat{{ "s" if params.repeats != 1 }}),
+  and may spend up to <b>${{ "%.2f"|format(params.max_total_budget_usd) }}</b> (${{ "%.2f"|format(params.max_run_budget_usd) }} per run).
+  {% if credit and credit.limit_remaining is not none %}OpenRouter credit left: ${{ "%.2f"|format(credit.limit_remaining) }}.{% endif %}
+  The cost estimate is in the Preview table further down.
+  <form method="post" action="/admin/evals/run" style="margin-top:10px;">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="confirmed" value="yes">
+    <input type="hidden" name="priority_set" value="{{ params.priority_set or '' }}">
+    {% for m in params.offerings or [] %}<input type="hidden" name="offerings" value="{{ m }}">{% endfor %}
+    {% for pr in params.profiles %}<input type="hidden" name="profiles" value="{{ pr }}">{% endfor %}
+    <input type="hidden" name="version" value="{{ params.version }}">
+    <input type="hidden" name="repeats" value="{{ params.repeats }}">
+    <input type="hidden" name="judge" value="{{ params.judge or '' }}">
+    <input type="hidden" name="max_run_budget_usd" value="{{ params.max_run_budget_usd }}">
+    <input type="hidden" name="max_total_budget_usd" value="{{ params.max_total_budget_usd }}">
+    <button class="btn" type="submit">Confirm and queue (up to ${{ "%.2f"|format(params.max_total_budget_usd) }})</button>
+    <a href="/admin/evals" class="btn secondary" style="text-decoration:none;">Cancel</a>
+  </form>
+</div>
+{% endif %}
 <div class="cards">
   <div class="card"><span class="num">{% if credit and credit.limit_remaining is not none %}${{ "%.2f"|format(credit.limit_remaining) }}{% elif credit %}no limit{% else %}?{% endif %}</span><span class="label">OpenRouter credit left</span></div>
   <div class="card"><span class="num">${{ "%.2f"|format(weekly_spent) }}</span><span class="label">Spent this week (cap ${{ "%.0f"|format(weekly_cap) }})</span></div>
@@ -70,15 +93,15 @@
 <form method="post" class="form-grid">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {{ param_fields(params) }}
-  <label>Confirm spend</label>
-  <span><label><input type="checkbox" name="confirm_spend" value="yes"> I confirm this job may spend up to the total cap above</label>
-    <span class="muted">(needed to queue; not needed to preview)</span></span>
   <span></span>
   <span>
     <button class="btn secondary" type="submit" formaction="/admin/evals/preview">Preview (spends $0)</button>
-    <button class="btn" type="submit" formaction="/admin/evals/run">Queue job</button>
+    <button class="btn" type="submit" formaction="/admin/evals/run">Queue job…</button>
+    <span class="muted">Queue job shows a confirmation with the estimate first; nothing is queued until you confirm.</span>
   </span>
 </form>
+
+
 
 {% if preview %}
 <h2>Preview</h2>

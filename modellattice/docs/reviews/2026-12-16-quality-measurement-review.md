@@ -254,6 +254,23 @@ a harder tier would be needed to rank them on quality.
   - a real cancel stopped a running job after 7 attempts ($0.007) with no
     partial score published.
 
+### Corrections after the first production pilot (2026-12-17)
+
+- **Wrong candidate list.** The `agent-os` set was GPT-6 luna, 6.2-sol and
+  6.3-astra. Agent OS's own `model-selection.json` lists six models, and
+  only luna was on both. The set now mirrors that file. The first pilot was
+  cancelled at 418 of 2,250 attempts, after spending $0.57.
+- **The judge's developer wasn't checked.** Only self-judging was blocked,
+  and the `same_provider_as_candidate` flag compared the host, so it was
+  true for every OpenRouter pair. The runner now refuses a judge from the
+  candidate's own developer, and batch selection skips such candidates with
+  a reason. The default judge is `qwen/qwen4-max`, from a developer none of
+  the six candidates come from.
+- **Queueing from the page.** A spend-confirmation checkbox kept being lost:
+  Preview and refusals reset it, along with the cap. It's replaced by a
+  server-side confirmation step that keeps the form values and refuses a cap
+  above the remaining credit.
+
 ### Still open
 
 - The open decisions listed above. Phase 1 uses the review's suggested

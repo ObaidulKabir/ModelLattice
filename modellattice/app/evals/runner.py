@@ -127,6 +127,14 @@ def _score_one_task(
     raise UnknownTaskProfileError(f"{task_profile_key!r} has no non-judge scorer")
 
 
+def same_developer(a: Offering, b: Offering) -> bool:
+    """True when two offerings' models come from the same developer (e.g.
+    two Google models), whoever hosts them. Unknown developer -> False."""
+    da = a.model.developer_id if a.model is not None else None
+    db_ = b.model.developer_id if b.model is not None else None
+    return da is not None and da == db_
+
+
 def _is_truncated(completion: CompletionResult, kind: str) -> bool:
     """A completion cut off at max_tokens with nothing usable in it - the
     usual sign of a reasoning model spending its whole budget thinking.
@@ -191,7 +199,7 @@ def _attempt(
         result = scorers.score_via_judge(judge_completion.text)
         if result.detail.get("error") != "invalid_judge_response":
             result.detail["candidate_answer"] = completion.text[:500]
-            result.detail["same_provider_as_candidate"] = judge_offering.provider_id == offering.provider_id
+            result.detail["same_developer_as_candidate"] = same_developer(judge_offering, offering)
             return _Attempt(result, None, {}, cost, completion.latency_ms)
         failure_msg = "invalid_judge_response"
     # The judge failed, not the candidate - the answer was never graded.
@@ -234,6 +242,14 @@ def run_evaluation(
         )
     if judge_offering is not None and judge_offering.id == offering.id:
         raise JudgeRequiredError("a model cannot judge itself - judge_offering must differ from the candidate offering")
+    if judge_offering is not None and same_developer(judge_offering, offering):
+        # v0.2 Section 9 and the 2026-12-16 review: a judge from the candidate's
+        # own developer may favour its house style. Comparing the HOST
+        # (OpenRouter for both) caught nothing - compare the developer.
+        raise JudgeRequiredError(
+            f"judge {judge_offering.provider_model_name!r} comes from the same developer as the candidate "
+            f"{offering.provider_model_name!r} - use a judge from a different developer"
+        )
 
     settings = get_settings()
     max_run_budget_usd = max_run_budget_usd if max_run_budget_usd is not None else settings.eval_max_run_budget_usd

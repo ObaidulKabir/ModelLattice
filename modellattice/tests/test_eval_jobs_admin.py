@@ -199,19 +199,43 @@ def test_admin_page_shows_credit_banks_and_coverage(client, admin_on, setup):
     assert "structured-extraction" in page and "Queue job" in page
 
 
-def test_queueing_needs_a_valid_csrf_token(client, admin_on, setup, db_session):
+def test_queueing_needs_a_valid_csrf_token_and_an_explicit_confirmation(client, admin_on, setup, db_session):
     token = _login(client)
     form = {"priority_set": "t", "profiles": ["structured-extraction"], "version": "2", "repeats": "1",
             "judge": "", "max_run_budget_usd": "1", "max_total_budget_usd": "2"}
     assert client.post("/admin/evals/run", data=form, follow_redirects=False).status_code == 403
     assert client.post("/admin/evals/run", data={**form, "csrf": "0" * 32}, follow_redirects=False).status_code == 403
+
+    # Step 1: "Queue job" shows a confirmation panel with the values kept - nothing is queued yet.
     resp = client.post("/admin/evals/run", data={**form, "csrf": token}, follow_redirects=False)
-    assert "confirm" in resp.headers["location"]  # the spend confirmation is required
+    assert resp.status_code == 200 and "Confirm and queue (up to $2.00)" in resp.text
+    assert 'name="confirmed" value="yes"' in resp.text and 'name="max_total_budget_usd" value="2.0"' in resp.text
     assert db_session.execute(select(EvalJob)).scalars().all() == []
-    resp = client.post("/admin/evals/run", data={**form, "csrf": token, "confirm_spend": "yes"}, follow_redirects=False)
+
+    # Step 2: confirming queues exactly those params.
+    resp = client.post("/admin/evals/run", data={**form, "csrf": token, "confirmed": "yes"}, follow_redirects=False)
     assert resp.status_code == 303 and "queued" in resp.headers["location"]
     job = db_session.execute(select(EvalJob)).scalar_one()
-    assert job.status == "queued" and job.requested_by.startswith("admin@")
+    assert job.status == "queued" and job.requested_by.startswith("admin@") and job.params["max_total_budget_usd"] == 2.0
+
+
+def test_a_cap_above_remaining_credit_is_refused_at_queue_time_with_values_kept(client, admin_on, setup, db_session):
+    token = _login(client)  # admin_on reports $12.50 of credit
+    form = {"priority_set": "t", "profiles": ["structured-extraction"], "version": "2", "repeats": "1",
+            "judge": "", "max_run_budget_usd": "1", "max_total_budget_usd": "15", "csrf": token, "confirmed": "yes"}
+    resp = client.post("/admin/evals/run", data=form, follow_redirects=False)
+    assert resp.status_code == 200 and "more than the $12.50 OpenRouter credit left" in resp.text
+    assert "Confirm and queue" not in resp.text  # no way to confirm an over-credit job
+    assert 'value="15.0"' in resp.text  # the admin's own value is kept, not reset to the default
+    assert db_session.execute(select(EvalJob)).scalars().all() == []
+
+
+def test_invalid_params_rerender_with_the_entered_values(client, admin_on, setup):
+    token = _login(client)
+    form = {"priority_set": "t", "profiles": ["structured-extraction"], "version": "2", "repeats": "9",
+            "judge": "", "max_run_budget_usd": "1", "max_total_budget_usd": "3", "csrf": token}
+    resp = client.post("/admin/evals/run", data=form, follow_redirects=False)
+    assert resp.status_code == 200 and "repeats must be between 1 and 5" in resp.text and 'value="9"' in resp.text
 
 
 def test_cancelling_a_queued_job_and_saving_the_schedule(client, admin_on, setup, db_session):
@@ -240,3 +264,25 @@ def test_a_job_can_be_limited_to_some_members_of_the_set(db_session, setup, monk
     assert jobs.normalize_params({**PARAMS, "offerings": ["test/model", "other/model"]})["offerings"] == []  # all = no filter
     with pytest.raises(jobs.JobParamsError, match="not in priority set"):
         jobs.normalize_params({**PARAMS, "offerings": ["nope/model"]})
+
+
+def test_a_candidate_from_the_judges_developer_is_skipped_with_a_reason(db_session, setup, monkeypatch):
+    """Gemini as a candidate with a Google judge must be skipped, not judged."""
+    google = Provider(name="Google", type="developer")
+    db_session.add(google)
+    db_session.flush()
+    host = db_session.execute(select(Provider).where(Provider.name == "OpenRouter")).scalar_one()
+    for slug in ("google/cand", "google/judge"):
+        m = Model(family=slug, developer_id=google.id, modalities=["text"])
+        db_session.add(m)
+        db_session.flush()
+        db_session.add(Offering(model_id=m.id, provider_id=host.id, provider_model_name=slug, api_features={"output_modalities": ["text"]}))
+    db_session.add(TaskProfile(key="rag-qa", version=2, label="r", definition={"system_prompt": "x", "tasks": [
+        {"id": "r1", "passage": "p", "question": "q", "gold_answer": "a"}]}))
+    db_session.commit()
+    monkeypatch.setattr(batch_module, "PRIORITY_SETS", {"t": ["google/cand", "test/model"]})
+    monkeypatch.setattr(jobs, "PRIORITY_SETS", {"t": ["google/cand", "test/model"]})
+    params = jobs.normalize_params({**PARAMS, "profiles": ["rag-qa"], "judge": "google/judge"})
+    (p,) = jobs.preview_job(db_session, params)
+    assert "google/cand" not in p.targets and "test/model" in p.targets
+    assert any(name == "google/cand" and "same developer as the judge" in reason for name, reason in p.skipped)

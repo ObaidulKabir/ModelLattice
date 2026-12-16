@@ -322,7 +322,7 @@ scripts/
   recompute_eval_scores.py  One-off correction of scores published before
                     the 2026-12-16 fixes (dry run unless --apply).
 docs/reviews/     Design reviews and their implementation status.
-tests/            pytest suite against an in-memory SQLite DB (274 tests).
+tests/            pytest suite against an in-memory SQLite DB (278 tests).
 Dockerfile, .dockerignore, docker-compose.yml  Containerizes the app
   itself (postgres was already containerized) - an `app` service
   (migrations then uvicorn) and a profile-gated `scheduler` service, so
@@ -663,7 +663,10 @@ score was S2 because the banks hold 3-5 tasks. Phase 2 (review additions
   `api_features`; this is how two music-generation models got text scores)
   and, for tool use, offerings without tool calling.
 - **Priority sets** (`app/evals/priority.py`): offerings a consumer
-  actually chooses between. `agent-os` is GPT-6 luna, sol and astra. A
+  actually chooses between. `agent-os` mirrors Agent OS's own
+  `model-selection.json`: GPT-6 Luna, Gemini 3.8 Flash and Claude Haiku 5.5
+  (standard), GPT-6.1 Sol and Claude Sonnet 5.5 (advanced), and Claude
+  Opus 5.5 (premium). A
   priority target is skipped only if it already holds a fresh S3 score on
   that profile and version.
 - **No-tool tasks.** `score_tool_use` accepts `expected_tool=None`: the
@@ -682,12 +685,17 @@ score was S2 because the banks hold 3-5 tasks. Phase 2 (review additions
 ```
 python -m scripts.upload_task_bank evals_private/code_edit_v2.json --apply
 python -m scripts.run_eval_batch --priority agent-os --all-profiles --version 2 --repeats 3 \
-    --judge-provider-model-name google/gemini-3.8-flash --max-run-budget-usd 10 --max-total-budget-usd 50 [--dry-run]
+    --judge-provider-model-name qwen/qwen4-max --max-run-budget-usd 10 --max-total-budget-usd 20 [--dry-run]
 ```
 
-The judge for v2 is `google/gemini-3.8-flash`. It comes from a different
-developer than both the GPT-6 candidates and Claude, which drafted the
-banks, so its scores don't compound an authorship bias. Agent OS must
+**The judge must come from a different developer than the candidate.**
+`run_evaluation` refuses a same-developer judge, and batch selection skips
+such candidates with the reason shown. Each judged result records
+`same_developer_as_candidate`. That replaces `same_provider_as_candidate`,
+which compared the host (OpenRouter on both sides) and so was true for every
+pair. The default judge is `qwen/qwen4-max` (Alibaba), a developer none of
+Agent OS's candidates come from. That also keeps it apart from Claude, which
+drafted the banks. Agent OS must
 request `…@2` profiles explicitly; `@1` scores remain as history.
 
 ### Running evaluations from the admin page
@@ -706,6 +714,11 @@ returns 404.
   never content), a coverage matrix for the priority set (score, interval,
   maturity, age, stale), job history with live progress and results, and
   the schedule.
+- **Queueing takes two steps.** "Queue job…" shows a confirmation panel at
+  the top of the page: exactly what will run, the cap and the remaining
+  credit. Nothing is queued until you click "Confirm and queue". A cap above
+  the remaining credit is refused right there. The form keeps your values
+  after any refusal. The default cap is $20.
 - **Preview** shows which models would run, which are skipped and why,
   and an estimated cost, spending $0. The estimate leaves out reasoning
   tokens; the caps are what's enforced.
