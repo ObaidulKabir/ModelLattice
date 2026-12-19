@@ -90,7 +90,8 @@
 <div class="sub" style="margin-top:6px;">Stale after {{ stale_days }} days. S3 needs 30+ scored tasks.</div>
 
 <h2>Start a job</h2>
-<form method="post" class="form-grid">
+<div class="sub">Fill the form for a model list: {% for s in priority_sets %}<a href="/admin/evals?set={{ s }}#start">{{ s }}</a>{% if not loop.last %} &middot; {% endif %}{% endfor %}</div>
+<form method="post" class="form-grid" id="start">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {{ param_fields(params) }}
   <span></span>
@@ -117,7 +118,7 @@
   {% endfor %}
   <tr><td colspan="4"><b>Total estimate</b></td><td><b>${{ "%.2f"|format(ns.total) }}{% if ns.unknown %} + unknown{% endif %}</b></td></tr>
 </table>
-<div class="sub" style="margin-top:6px;">An estimate from prompt sizes and typical answer lengths. Reasoning tokens aren't included, so real cost can be higher; the caps above are what's enforced.</div>
+<div class="sub" style="margin-top:6px;">An estimate from prompt sizes and typical answer lengths. Reasoning tokens aren't included (except for translation-en-bn), so real cost can be higher; the caps above are what's enforced.</div>
 {% endif %}
 
 <h2>Jobs</h2>

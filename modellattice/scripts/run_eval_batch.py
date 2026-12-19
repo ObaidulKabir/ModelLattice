@@ -5,9 +5,11 @@ today). This does not change the project's standing rule that evals are
 a deliberate, explicit action, never an automatic background one
 (app/config.py) - it's a second manual command, not a scheduler hook.
 
-All 5 task profiles are supported. `rag-qa`/`summarization` are judge-
-scored and need `--judge-provider-model-name` (or `--judge-offering`):
-ONE judge, explicitly chosen by you, reused for every candidate in the
+All 6 task profiles are supported, but `--all-profiles` leaves out
+`translation-en-bn`: run it by name, with `--priority translation`.
+`rag-qa`, `summarization` and `translation-en-bn` are judge-scored and
+need `--judge-provider-model-name` (`translation-en-bn` accepts only
+`qwen/qwen4-max`): ONE judge, explicitly chosen by you, reused for every candidate in the
 batch - exactly the same judge-required rule scripts/run_eval.py already
 enforces for a single call, just applied once per batch instead of once
 per invocation. Picking a good judge model is a quality judgment call
@@ -22,7 +24,7 @@ Usage:
         --max-total-budget-usd 5.00 --limit 50 [--dry-run]
 
     # Phase 2 priority pass: a named set (app/evals/priority.py) on every
-    # profile of the private v2 banks, 3 repeats per task, one budget.
+    # general profile of the private v2 banks, 3 repeats per task, one budget.
     .venv/Scripts/python.exe -m scripts.run_eval_batch \\
         --priority agent-os --all-profiles --version 2 --repeats 3 \\
         --judge-provider-model-name google/gemini-3.8-flash \\
@@ -52,7 +54,7 @@ import sys
 from app.config import get_settings
 from app.db import SessionLocal
 from app.evals.jobs import (
-    ALL_PROFILES, JUDGE_PROFILES, JobParamsError, default_client_factory, normalize_params, preview_job, run_eval_job,
+    ALL_PROFILES, GENERAL_PROFILES, JUDGE_PROFILES, JobParamsError, default_client_factory, normalize_params, preview_job, run_eval_job,
 )
 from app.evals.model_client import NoLiveKeyError, UnsupportedProviderError
 from app.evals.priority import PRIORITY_SETS
@@ -62,7 +64,7 @@ from app.evals.runner import get_weekly_spent
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run real ModelLattice evaluations across many offerings in one budget-gated batch.")
     parser.add_argument("--task-profile", choices=ALL_PROFILES)
-    parser.add_argument("--all-profiles", action="store_true", help="run every profile in turn, sharing one total budget")
+    parser.add_argument("--all-profiles", action="store_true", help="run every general profile in turn, sharing one total budget (not translation-en-bn)")
     parser.add_argument("--version", type=int, default=1)
     parser.add_argument("--priority", choices=sorted(PRIORITY_SETS), help="evaluate a named priority set instead of zero-coverage breadth")
     parser.add_argument("--repeats", type=int, default=1, help="attempts per task (n stays the task count)")
@@ -71,12 +73,12 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=50, help="max offerings per profile (breadth mode)")
     parser.add_argument("--dry-run", action="store_true", help="show what would run and an estimated cost; spend nothing")
     parser.add_argument("--judge-offering", help=argparse.SUPPRESS)  # kept for old invocations; use the name
-    parser.add_argument("--judge-provider-model-name", help="Judge's provider model name (rag-qa/summarization only)")
+    parser.add_argument("--judge-provider-model-name", help="Judge's provider model name (judge-scored profiles only)")
     args = parser.parse_args()
 
     if bool(args.task_profile) == bool(args.all_profiles):
         parser.error("pass exactly one of --task-profile or --all-profiles")
-    profiles = ALL_PROFILES if args.all_profiles else [args.task_profile]
+    profiles = GENERAL_PROFILES if args.all_profiles else [args.task_profile]
     judge = args.judge_provider_model_name
     if args.judge_offering and not judge:
         from app.models.catalog import Offering
@@ -85,7 +87,7 @@ def main() -> None:
             o = s.get(Offering, uuid.UUID(args.judge_offering))
             judge = o.provider_model_name if o else None
     if any(p in JUDGE_PROFILES for p in profiles) and not judge:
-        parser.error("rag-qa/summarization are judge-scored: pass --judge-provider-model-name")
+        parser.error("this profile is judge-scored: pass --judge-provider-model-name")
     if not any(p in JUDGE_PROFILES for p in profiles) and judge:
         parser.error(f"{args.task_profile!r} is not judge-scored: --judge-provider-model-name does not apply")
 
@@ -115,7 +117,7 @@ def main() -> None:
                 for name in p.targets:
                     print(f"  run  {name}")
                 est = f"${p.est_cost_usd:.4f}" if p.est_cost_usd is not None else "unknown (missing pricing)"
-                print(f"  {p.attempts} attempts, estimated cost {est} (excludes reasoning tokens)")
+                print(f"  {p.attempts} attempts, estimated cost {est} ({'includes' if p.profile == 'translation-en-bn' else 'excludes'} reasoning tokens)")
             print("\n--dry-run: no evaluations were run, no budget was spent.")
             return
 

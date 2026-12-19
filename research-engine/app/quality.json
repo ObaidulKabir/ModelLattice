@@ -1,0 +1,14 @@
+{
+  "version": "translation-test-writer-1",
+  "calibration": {
+    "TestQuality": {
+      "agreementLowerBound": 0.8,
+      "provisional": true,
+      "note": "Not measured. This review only improves drafts: a person approves every test before it is used."
+    }
+  },
+  "offerings": {
+    "author": { "modelFamily": "Mistral", "tier": "standard", "contextWindow": 200000 },
+    "reviewer": { "modelFamily": "Qwen", "tier": "advanced", "contextWindow": 200000 }
+  }
+}

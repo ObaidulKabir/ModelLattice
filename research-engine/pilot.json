@@ -1,0 +1,35 @@
+{
+  "prices_checked": "2026-12-19, USD per million tokens, from OpenRouter",
+  "key_variable": "RESEARCH_ENGINE_KEY",
+  "limits_usd": { "write": 0.90, "trial": 1.10 },
+  "write_batch_ceiling_usd": 0.15,
+  "candidates": [
+    { "model": "deepseek/deepseek-v4.1-flash-1214", "input": 0.15, "output": 0.60 },
+    { "model": "google/gemini-3.8-flash", "input": 0.825, "output": 4.125 },
+    { "model": "openai/gpt-6-luna", "input": 0.10, "output": 0.50 },
+    { "model": "anthropic/claude-haiku-5.5", "input": 0.10, "output": 0.50 }
+  ],
+  "judge": { "model": "qwen/qwen3.5-35b-a3b", "input": 0.065, "output": 0.75 },
+  "fallback_judge": { "model": "qwen/qwen4-max", "input": 1.425, "output": 4.275 },
+  "trial_tests": 10,
+  "damaged": 8,
+  "pass_mark": 0.7,
+  "min_agreement": 0.8,
+  "min_damaged_caught": 7,
+  "second_check": {
+    "translators": ["deepseek/deepseek-v4.1-flash-1214", "openai/gpt-6-luna", "anthropic/claude-haiku-5.5"],
+    "planted": { "reversed": 12, "missing": 6, "number": 6, "foreign": 3, "english": 3 },
+    "min_planted": 25,
+    "min_reversed": 10,
+    "min_agreement": 0.9,
+    "max_reversed_missed": 1
+  },
+  "briefs": [
+    { "theme": "Everyday prose: home, travel, school, shopping, family", "standard": 3, "hard": 2 },
+    { "theme": "Idioms and figurative language in natural stories or talk", "standard": 2, "hard": 3 },
+    { "theme": "Names, numbers, dates, prices and measurements", "standard": 3, "hard": 2 },
+    { "theme": "Business and formal writing: letters, notices, agreements", "standard": 2, "hard": 3 },
+    { "theme": "Texts of 2 to 4 paragraphs each: news, stories, opinion", "standard": 3, "hard": 2 },
+    { "theme": "Technical and instructional text with English terms: software, health, farming", "standard": 2, "hard": 3 }
+  ]
+}
