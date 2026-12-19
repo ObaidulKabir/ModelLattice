@@ -72,6 +72,10 @@ def validate(bank: dict, min_tasks: int = 40) -> list[str]:
         for t in tasks:
             if not t.get("key_facts"):
                 problems.append(f"{t.get('id')}: key_facts must be a non-empty list")
+    if key == "translation-en-bn":
+        for t in tasks:
+            if not t.get("must_convey"):
+                problems.append(f"{t.get('id')}: must_convey must be a non-empty list")
     if key == "code-edit" and not problems:
         for t in tasks:
             if score_code_edit(t["starter_code"], t["test_code"]).passed:

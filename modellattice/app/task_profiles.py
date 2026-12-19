@@ -8,9 +8,9 @@ review.md, finding "Another task type's score is returned": an unknown
 profile such as no-such-profile@1 used to return 69 S3 scores measured on
 structured-extraction).
 """
-_KEYS = ("structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization")
+_KEYS = ("structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization", "translation-en-bn")
 
-# @1: the small public sample banks (app/evals/tasks/). @2: the ~50-task
+# @1: the small public sample banks (app/evals/tasks/). @2: the 30-50 task
 # banks stored privately in the task_profile table (app/evals/banks.py).
 # Scores from different versions are never mixed or compared.
 KNOWN_TASK_PROFILES: tuple[str, ...] = tuple(f"{k}@{v}" for v in (1, 2) for k in _KEYS)

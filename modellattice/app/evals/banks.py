@@ -23,6 +23,7 @@ Task fields by profile:
     tool-use-agent         id, prompt, expected_tool (null = no call), expected_args
     rag-qa                 id, passage, question, gold_answer
     summarization          id, document, max_words, key_facts (list)
+    translation-en-bn      id, source, must_convey (list), traps (list), paragraphs
 """
 import dataclasses
 import hashlib
@@ -37,6 +38,7 @@ from app.evals.tasks import (
     structured_extraction_v1,
     summarization_v1,
     tool_use_agent_v1,
+    translation_en_bn_v1,
 )
 from app.models.decision import TaskProfile
 
@@ -48,6 +50,7 @@ PROFILE_KINDS: dict[str, str] = {
     "tool-use-agent": "tools",
     "rag-qa": "judge",
     "summarization": "judge",
+    "translation-en-bn": "judge",
 }
 
 REQUIRED_TASK_FIELDS: dict[str, tuple[str, ...]] = {
@@ -56,6 +59,7 @@ REQUIRED_TASK_FIELDS: dict[str, tuple[str, ...]] = {
     "tool-use-agent": ("id", "prompt", "expected_tool", "expected_args"),
     "rag-qa": ("id", "passage", "question", "gold_answer"),
     "summarization": ("id", "document", "max_words", "key_facts"),
+    "translation-en-bn": ("id", "source", "must_convey", "traps", "paragraphs"),
 }
 
 # Fields kept in the stored bank for validation only and never handed to
@@ -68,9 +72,22 @@ _V1_MODULES = {
     "tool-use-agent": tool_use_agent_v1,
     "rag-qa": rag_qa_v1,
     "summarization": summarization_v1,
+    "translation-en-bn": translation_en_bn_v1,
 }
 
 DEFAULT_MAX_TOKENS = 1024
+
+# Profiles whose judge was checked against a person: only that judge may score
+# them. The others accept any judge from another developer.
+REQUIRED_JUDGES: dict[str, str] = {"translation-en-bn": translation_en_bn_v1.JUDGE}
+
+# Extra options for one call, where a profile needs more than the client's
+# defaults (1,024 tokens, 60 seconds). Set here and not by an uploaded bank:
+# like the judge prompt, they are part of how the profile is scored.
+_CALL_OPTIONS: dict[str, dict] = {"translation-en-bn": {"timeout": translation_en_bn_v1.TIMEOUT_S}}
+_JUDGE_OPTIONS: dict[str, dict] = {
+    "translation-en-bn": {"max_tokens": translation_en_bn_v1.JUDGE_MAX_TOKENS, "timeout": translation_en_bn_v1.JUDGE_TIMEOUT_S},
+}
 
 
 class UnknownTaskBankError(RuntimeError):
@@ -92,6 +109,14 @@ class Bank:
     SCHEMA: dict | None = None
     TOOLS: list[dict] | None = None
     build_judge_prompt: typing.Callable[[dict, str], str] | None = None
+
+    @property
+    def call_options(self) -> dict:
+        return _CALL_OPTIONS.get(self.key, {})
+
+    @property
+    def judge_options(self) -> dict:
+        return _JUDGE_OPTIONS.get(self.key, {})
 
 
 def content_hash(definition: dict) -> str:
@@ -119,6 +144,8 @@ def _judge_prompt_for(key: str, version: int):
         return rag_qa_v1.build_judge_prompt  # same fields and rubric in v2
     if key == "summarization":
         return summarization_v1.build_judge_prompt if version == 1 else _summarization_v2_judge_prompt
+    if key == "translation-en-bn":
+        return translation_en_bn_v1.build_judge_prompt
     return None
 
 
@@ -128,6 +155,7 @@ def _v1_bank(key: str) -> Bank:
     return Bank(
         key=key, version=1, kind=PROFILE_KINDS[key], SYSTEM_PROMPT=module.SYSTEM_PROMPT, TASKS=tasks,
         content_hash=content_hash({"tasks": tasks, "system_prompt": module.SYSTEM_PROMPT}),
+        max_tokens=getattr(module, "MAX_TOKENS", DEFAULT_MAX_TOKENS),
         SCHEMA=getattr(module, "SCHEMA", None), TOOLS=getattr(module, "TOOLS", None),
         build_judge_prompt=_judge_prompt_for(key, 1),
     )

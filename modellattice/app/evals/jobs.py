@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.evals.banks import PROFILE_KINDS, UnknownTaskBankError, load_bank
+from app.evals.banks import PROFILE_KINDS, REQUIRED_JUDGES, UnknownTaskBankError, load_bank
 from app.evals.batch import BatchTarget, run_batch, select_priority_targets, select_targets
 from app.evals.runner import same_developer
 from app.evals.priority import PRIORITY_SETS
@@ -41,13 +41,16 @@ from app.services.cost import _is_known_price, get_current_prices
 
 logger = logging.getLogger("modellattice.evals.jobs")
 
-ALL_PROFILES = ["structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization"]
+# What a job runs unless told otherwise. A profile for one language or domain
+# is not in here: it has its own model list (app/evals/priority.py).
+GENERAL_PROFILES = ["structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization"]
+ALL_PROFILES = [*GENERAL_PROFILES, "translation-en-bn"]
 JUDGE_PROFILES = {p for p, kind in PROFILE_KINDS.items() if kind == "judge"}
 # From a developer none of the Agent OS candidates come from (OpenAI, Google,
 # Anthropic) - chosen 2026-12-17. The runner refuses a same-developer judge.
 DEFAULT_JUDGE = "qwen/qwen4-max"
 DEFAULT_PARAMS = {
-    "priority_set": "agent-os", "profiles": ALL_PROFILES, "version": 2, "repeats": 3,
+    "priority_set": "agent-os", "profiles": GENERAL_PROFILES, "version": 2, "repeats": 3,
     "judge": DEFAULT_JUDGE, "max_run_budget_usd": 10.0, "max_total_budget_usd": 20.0, "limit": 50,
 }
 
@@ -103,7 +106,10 @@ def normalize_params(raw: dict) -> dict:
     if p["max_total_budget_usd"] > weekly:
         raise JobParamsError(f"total budget can't exceed the weekly cap (${weekly:.2f})")
     if any(x in JUDGE_PROFILES for x in profiles) and not p.get("judge"):
-        raise JobParamsError("rag-qa and summarization need a judge model")
+        raise JobParamsError(f"{', '.join(x for x in profiles if x in JUDGE_PROFILES)} need a judge model")
+    for x in profiles:
+        if x in REQUIRED_JUDGES and p["judge"] != REQUIRED_JUDGES[x]:
+            raise JobParamsError(f"{x} may only be judged by {REQUIRED_JUDGES[x]}, the judge that was checked against a person")
     return p
 
 
@@ -140,10 +146,14 @@ def _targets_for(db: Session, params: dict, profile: str, judge: Offering | None
 
 _OUTPUT_TOKENS = {"text": 150, "tools": 80, "code": 350, "judge": 150}  # rough completion sizes per call
 _JUDGE_OUTPUT_TOKENS = 60
+# Bangla takes more tokens than English, and this judge thinks before it
+# answers. Rounded up from the pilot's real costs, thinking included:
+# (candidate output, judge prompt, judge output) tokens per call.
+_PROFILE_TOKENS = {"translation-en-bn": (1400, 1800, 600)}
 
 
 def _task_chars(task: dict) -> int:
-    return sum(len(str(task.get(k, ""))) for k in ("text", "prompt", "passage", "question", "document"))
+    return sum(len(str(task.get(k, ""))) for k in ("text", "prompt", "passage", "question", "document", "source"))
 
 
 def _price_pair(db: Session, offering: Offering) -> tuple[float, float] | None:
@@ -181,19 +191,20 @@ def preview_job(db: Session, params: dict) -> list[ProfilePreview]:
         targets, skipped = _targets_for(db, params, profile, judge)
         n_calls = len(bank.TASKS) * params["repeats"]
         prompt_tokens = (len(bank.SYSTEM_PROMPT) + sum(_task_chars(t) for t in bank.TASKS) / len(bank.TASKS)) / 4
+        output_tokens, judge_prompt, judge_output = _PROFILE_TOKENS.get(
+            profile, (_OUTPUT_TOKENS[bank.kind], prompt_tokens + _OUTPUT_TOKENS["judge"] + 150, _JUDGE_OUTPUT_TOKENS))
         cost: float | None = 0.0
         for t in targets:
             prices = _price_pair(db, t.offering)
             if prices is None:
                 cost = None
                 break
-            per_call = (prompt_tokens * prices[0] + _OUTPUT_TOKENS[bank.kind] * prices[1]) / 1e6
+            per_call = (prompt_tokens * prices[0] + output_tokens * prices[1]) / 1e6
             if bank.kind == "judge":
                 if judge_prices is None:
                     cost = None
                     break
-                judge_prompt = prompt_tokens + _OUTPUT_TOKENS["judge"] + 150
-                per_call += (judge_prompt * judge_prices[0] + _JUDGE_OUTPUT_TOKENS * judge_prices[1]) / 1e6
+                per_call += (judge_prompt * judge_prices[0] + judge_output * judge_prices[1]) / 1e6
             cost += per_call * n_calls
         out.append(ProfilePreview(
             profile, len(bank.TASKS), None, [t.offering.provider_model_name for t in targets], skipped,

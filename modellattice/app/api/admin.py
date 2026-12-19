@@ -23,7 +23,7 @@ from app.evals.jobs import (
     ALL_PROFILES, DEFAULT_PARAMS, JUDGE_PROFILES, JobParamsError, enqueue_job, get_schedule, next_scheduled_run,
     normalize_params, openrouter_credit, preview_job,
 )
-from app.evals.priority import PRIORITY_SETS
+from app.evals.priority import PRIORITY_SETS, SET_PARAMS
 from app.evals.runner import get_weekly_spent
 from app.models.catalog import Offering
 from app.models.decision import TaskProfile
@@ -149,6 +149,10 @@ def _page(
 
 @router.get("/evals", response_class=HTMLResponse)
 def evals_page(request: Request, db: Session = Depends(get_db), cookie: str = Depends(admin_auth.require_admin)):
+    # ?set=NAME fills the form for that model list. Reading it changes nothing.
+    chosen = request.query_params.get("set")
+    if chosen in PRIORITY_SETS:
+        return _page(request, db, cookie, form_params={**DEFAULT_PARAMS, "priority_set": chosen, **SET_PARAMS.get(chosen, {})})
     return _page(request, db, cookie)
 
 

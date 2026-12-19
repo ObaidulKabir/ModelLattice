@@ -126,7 +126,8 @@ def recommend_model(
     """Get a ranked, explainable model recommendation for a task, under
     the given constraints. `task_profile` must be one of the measured
     profiles (structured-extraction@1, code-edit@1, tool-use-agent@1,
-    rag-qa@1, summarization@1); any other returns an error rather than a
+    rag-qa@1, summarization@1, translation-en-bn@1 for English to Bangla,
+    or the same at @2); any other returns an error rather than a
     different profile's scores. Quality comes with `ci_low`/`ci_high`
     (95% Wilson), `sample_size` and `maturity` (S3 needs 30+ scored
     tasks; smaller samples are S2) - read the interval, not just the

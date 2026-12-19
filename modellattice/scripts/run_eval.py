@@ -15,8 +15,9 @@ Usage:
         --task-profile tool-use-agent \\
         --provider-model-name "openai/gpt-5-mini"
 
-rag-qa and summarization are judge-scored and require a second,
-independent model (never the candidate itself - v0.2 Section 9):
+rag-qa, summarization and translation-en-bn are judge-scored and require
+a second, independent model (never the candidate itself - v0.2 Section 9).
+translation-en-bn accepts only qwen/qwen4-max:
 
     .venv/Scripts/python.exe -m scripts.run_eval \\
         --task-profile rag-qa \\
@@ -39,9 +40,10 @@ from app.evals.runner import (
     get_weekly_spent,
     run_evaluation,
 )
+from app.evals.banks import PROFILE_KINDS
 from app.models.catalog import Offering
 
-JUDGE_PROFILES = {"rag-qa", "summarization"}
+JUDGE_PROFILES = {key for key, kind in PROFILE_KINDS.items() if kind == "judge"}
 
 
 def _find_offering(db, offering_arg, provider_model_name_arg):
@@ -54,14 +56,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run a real ModelLattice evaluation against a live offering.")
     parser.add_argument(
         "--task-profile", required=True,
-        choices=["structured-extraction", "code-edit", "tool-use-agent", "rag-qa", "summarization"],
+        choices=list(PROFILE_KINDS),
     )
     parser.add_argument("--version", type=int, default=1)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--offering", help="Offering UUID")
     group.add_argument("--provider-model-name", help="e.g. 'anthropic/claude-fable-5.2' (OpenRouter offerings only)")
-    parser.add_argument("--judge-offering", help="Judge's offering UUID (rag-qa/summarization only)")
-    parser.add_argument("--judge-provider-model-name", help="Judge's provider model name (rag-qa/summarization only)")
+    parser.add_argument("--judge-offering", help="Judge's offering UUID (judge-scored profiles only)")
+    parser.add_argument("--judge-provider-model-name", help="Judge's provider model name (judge-scored profiles only)")
     parser.add_argument("--max-budget-usd", type=float, default=None)
     args = parser.parse_args()
 

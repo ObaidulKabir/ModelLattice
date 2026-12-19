@@ -1,0 +1,20 @@
+{
+  "offerings": {
+    "author": {
+      "apiBaseUrl": "https://openrouter.ai/api/v1",
+      "modelId": "mistralai/mistral-large-2512",
+      "apiKeyEnv": "RESEARCH_ENGINE_KEY",
+      "usdPerMillionInputTokens": 0.5,
+      "usdPerMillionOutputTokens": 1.5,
+      "maxOutputTokens": 16000
+    },
+    "reviewer": {
+      "apiBaseUrl": "https://openrouter.ai/api/v1",
+      "modelId": "qwen/qwen3.5-35b-a3b",
+      "apiKeyEnv": "RESEARCH_ENGINE_KEY",
+      "usdPerMillionInputTokens": 0.065,
+      "usdPerMillionOutputTokens": 0.75,
+      "maxOutputTokens": 24000
+    }
+  }
+}

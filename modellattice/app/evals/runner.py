@@ -5,12 +5,12 @@ executed, then a single aggregate `task_quality_score` Measurement with
 a confidence interval - never a fabricated score for a model that was
 never actually called.
 
-Five task profiles, three scoring kinds:
+Six task profiles, four scoring kinds:
 - "text": structured-extraction - deterministic JSON/F1 scoring.
 - "code": code-edit - a real pytest subprocess run.
 - "tools": tool-use-agent - deterministic check of the actual function
   call emitted, no judge needed.
-- "judge": rag-qa, summarization - a SEPARATE judge model (never the
+- "judge": rag-qa, summarization, translation-en-bn - a SEPARATE judge model (never the
   candidate itself) rates the candidate's completion against a rubric
   (v0.2 Section 9: "judge models come from a different provider than
   the candidate where possible").
@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.evals import scorers
 from app.evals.model_client import CompletionResult
-from app.evals.banks import PROFILE_KINDS, Bank, UnknownTaskBankError, load_bank
+from app.evals.banks import PROFILE_KINDS, REQUIRED_JUDGES, Bank, UnknownTaskBankError, load_bank
 from app.evals.stats import MIN_SAMPLES_FOR_S3, confidence_interval, maturity_for, wilson_interval
 from app.models.catalog import Offering
 from app.models.evaluation import EvalResult, EvalRun
@@ -172,7 +172,9 @@ def _attempt(
             user_text = f"Passage:\n{task['passage']}\n\nQuestion: {task['question']}"
         elif bank.key == "summarization":
             user_text = f"Document:\n{task['document']}\n\n(Limit: {task['max_words']} words.)"
-        completion = client.complete(system=bank.SYSTEM_PROMPT, user=user_text, max_tokens=bank.max_tokens)
+        elif bank.key == "translation-en-bn":
+            user_text = task["source"]
+        completion = client.complete(system=bank.SYSTEM_PROMPT, user=user_text, max_tokens=bank.max_tokens, **bank.call_options)
 
     if completion.error:
         return _Attempt(None, "infrastructure", {"error": completion.error, "infrastructure_failure": True}, 0.0, completion.latency_ms)
@@ -190,7 +192,7 @@ def _attempt(
         return _Attempt(_score_one_task(bank.key, bank, task, completion), None, {}, cost, completion.latency_ms)
 
     judge_completion = judge_client.complete(
-        system=scorers.JUDGE_SYSTEM_PROMPT, user=bank.build_judge_prompt(task, completion.text),
+        system=scorers.JUDGE_SYSTEM_PROMPT, user=bank.build_judge_prompt(task, completion.text), **bank.judge_options,
     )
     if judge_completion.error:
         failure_msg = f"judge_error: {judge_completion.error}"
@@ -202,6 +204,8 @@ def _attempt(
             result.detail["same_developer_as_candidate"] = same_developer(judge_offering, offering)
             return _Attempt(result, None, {}, cost, completion.latency_ms)
         failure_msg = "invalid_judge_response"
+        if judge_completion.finish_reason == "length":
+            failure_msg = "judge_truncated: the judge reached its token limit before giving a score"
     # The judge failed, not the candidate - the answer was never graded.
     return _Attempt(
         None, "judge", {"error": failure_msg, "judge_failure": True, "candidate_answer": completion.text[:500]},
@@ -249,6 +253,12 @@ def run_evaluation(
         raise JudgeRequiredError(
             f"judge {judge_offering.provider_model_name!r} comes from the same developer as the candidate "
             f"{offering.provider_model_name!r} - use a judge from a different developer"
+        )
+
+    required_judge = REQUIRED_JUDGES.get(task_profile_key)
+    if required_judge and judge_offering.provider_model_name != required_judge:
+        raise JudgeRequiredError(
+            f"{task_profile_key!r} may only be judged by {required_judge!r}, the judge that was checked against a person"
         )
 
     settings = get_settings()

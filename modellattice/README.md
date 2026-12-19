@@ -446,7 +446,7 @@ that happens to be set in a shared environment; it looks only for
 `OPENROUTER_API_KEY`, since OpenRouter is the one connector this MVP has.
 
 `scripts.run_eval` only works against `OpenRouter`-hosted offerings. All
-five task profiles are implemented:
+six task profiles are implemented:
 
 | Profile | Scoring | Needs a judge? |
 |---|---|---|
@@ -455,6 +455,7 @@ five task profiles are implemented:
 | `tool-use-agent` | Deterministic check of the actual function call emitted (OpenAI-compatible `tools`) | No |
 | `rag-qa` | Correctness + groundedness | Yes - a separate model, never the candidate |
 | `summarization` | Coverage/faithfulness/concision rubric | Yes - a separate model, never the candidate |
+| `translation-en-bn` | English to Bangla: meaning, natural Bangla, names/numbers/layout | Yes - only `qwen/qwen4-max` |
 
 `rag-qa` and `summarization` require `--judge-provider-model-name` (or
 `--judge-offering`): a second offering, in keeping with v0.2 Section 9
@@ -697,6 +698,31 @@ pair. The default judge is `qwen/qwen4-max` (Alibaba), a developer none of
 Agent OS's candidates come from. That also keeps it apart from Claude, which
 drafted the banks. Agent OS must
 request `…@2` profiles explicitly; `@1` scores remain as history.
+
+### English-to-Bangla translation
+
+`translation-en-bn` is the first profile for one language, and the first whose
+judge was checked against a person. `qwen/qwen4-max` agreed with one Bangla
+reader on 38 of 40 translations and caught all 30 planted mistakes
+(`../research-engine/DESIGN.md`, section 11). That proof covers one judge with
+one set of instructions, so `run_evaluation` refuses any other judge, and a
+test fails if the instructions change. Treat the judge as provisional: only
+one person has checked it.
+
+The judge thinks before it answers, so this profile gives it 12,000 tokens and
+10 minutes a call (`app/evals/banks.py`). Other profiles keep the defaults.
+
+The private `@2` bank has 30 tasks, the minimum for S3. One task that never
+gets a score makes the result S2. Upload it with a lower minimum, then choose
+the `translation` model list on the admin page:
+
+```
+python -m scripts.upload_task_bank evals_private/translation-pilot/translation_en_bn_v2.json --min-tasks 30 [--apply]
+python -m scripts.run_eval_batch --priority translation --task-profile translation-en-bn --version 2 \
+    --judge-provider-model-name qwen/qwen4-max --max-run-budget-usd 1 --max-total-budget-usd 3 [--dry-run]
+```
+
+`--all-profiles` and the default job leave this profile out.
 
 ### Running evaluations from the admin page
 
