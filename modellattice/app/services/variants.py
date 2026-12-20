@@ -11,7 +11,9 @@ OpenRouter publishes some models a second time under a suffixed slug:
   same way: its cost skews comparisons exactly like a ':free' slug does.
   A variable or unknown price is never treated as $0.
 - ':batch' - a batch-API-only copy that the chat-completions endpoint
-  rejects with HTTP 404, so the eval runner can never call it.
+  rejects with HTTP 404, so the eval runner can never call it. It is never
+  recommended and carries no connection: OpenRouter lists /api/v1/batches
+  as its only endpoint (all 91 of them, checked 2026-12-21).
 """
 from app.models.catalog import Offering
 
@@ -20,8 +22,12 @@ def is_free_variant(offering: Offering) -> bool:
     return (offering.provider_model_name or "").endswith(":free")
 
 
+def is_batch_slug(provider_model_name: str | None) -> bool:
+    return (provider_model_name or "").endswith(":batch")
+
+
 def is_batch_variant(offering: Offering) -> bool:
-    return (offering.provider_model_name or "").endswith(":batch")
+    return is_batch_slug(offering.provider_model_name)
 
 
 def is_free_offering(offering: Offering, cost_per_1k_tasks_usd: float | None) -> bool:

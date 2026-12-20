@@ -26,6 +26,8 @@ import dataclasses
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.services.variants import is_batch_slug
+
 
 @dataclasses.dataclass(frozen=True)
 class ConnectionInfo:
@@ -60,6 +62,61 @@ CONNECTION_INFO: dict[str, ConnectionInfo] = {
 
 def connection_info_for(provider_name: str) -> ConnectionInfo | None:
     return CONNECTION_INFO.get(provider_name)
+
+
+@dataclasses.dataclass(frozen=True)
+class RegionalService:
+    """The service a provider runs in a region the caller chooses, when it
+    is a different service from the one in CONNECTION_INFO. Residency
+    evidence is about THIS service; price and training-policy evidence is
+    about the general one."""
+
+    name: str
+    general_service: str
+    auth_scheme: str
+    docs_url: str
+
+    def base_url(self, region: str) -> str:
+        # Google's documented hosts: the "us" and "eu" multi-regions have
+        # their own form, every other region is a host prefix.
+        host = f"aiplatform.{region}.rep.googleapis.com" if region in ("us", "eu") else f"{region}-aiplatform.googleapis.com"
+        return f"https://{host}/v1/projects/YOUR_PROJECT_ID/locations/{region}/publishers/google"
+
+
+REGIONAL_SERVICES: dict[str, RegionalService] = {
+    # app/connectors/google_deployment.py reads Vertex AI's region table. The
+    # Gemini API address in CONNECTION_INFO has no region in it at all.
+    "Google": RegionalService(
+        name="Vertex AI", general_service="Gemini API",
+        auth_scheme="Bearer token in the Authorization header (a Google Cloud access token for your own project, not a Gemini API key)",
+        docs_url="https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations",
+    ),
+}
+
+
+def connection_for(provider_name: str, provider_model_name: str, residency_regions: list[str] | None = None) -> dict | None:
+    """The `connection` block for one offering - the only place that builds
+    it, for REST, MCP and the dashboard. Pass `residency_regions` when the
+    caller asked for data residency: the answer is then a regional address
+    or None, never the general one, which doesn't keep data in a region."""
+    if is_batch_slug(provider_model_name):
+        return None
+    if residency_regions is not None:
+        service = REGIONAL_SERVICES.get(provider_name)
+        if service is None or not residency_regions:
+            return None
+        urls = {region: service.base_url(region) for region in residency_regions}
+        return {
+            "api_base_url": next(iter(urls.values())), "model_id": provider_model_name,
+            "auth_scheme": service.auth_scheme, "docs_url": service.docs_url, "region_base_urls": urls,
+        }
+    info = connection_info_for(provider_name)
+    if info is None:
+        return None
+    return {
+        "api_base_url": info.api_base_url, "model_id": provider_model_name,
+        "auth_scheme": info.auth_scheme, "docs_url": info.docs_url,
+    }
 
 
 def seed_provider_urls(db: Session) -> int:

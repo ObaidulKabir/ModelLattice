@@ -7,7 +7,7 @@ import datetime as dt
 
 from sqlalchemy import select
 
-from app.connectors.base import RawOffering, ingest, upsert_price
+from app.connectors.base import RawOffering, ingest, upsert_price, write_measurement_if_changed
 from app.models.catalog import Offering
 from app.models.measurement import EvidenceSource, Measurement
 from app.models.pricing import PricePoint
@@ -240,3 +240,111 @@ def test_known_price_is_well_formed(db_session):
     for p in prices:
         assert p.state == PriceState.KNOWN.value
         assert p.amount is not None and p.amount > 0
+
+
+# --- dates, withdrawals and disagreements ------------------------------------------
+
+
+def _source(db, uri, type_=EvidenceType.OFFICIAL_DOC.value):
+    e = EvidenceSource(type=type_, uri=uri, collected_at=dt.datetime.now(dt.timezone.utc))
+    db.add(e)
+    db.flush()
+    return e
+
+
+def _rows(db, key):
+    return db.execute(
+        select(Measurement).where(Measurement.attribute_key == key).order_by(Measurement.observed_at)
+    ).scalars().all()
+
+
+def _utc(value):
+    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+
+
+def _indexed(intelligence, coding):
+    raw = _offering("Acme", "Acme One", "acme/one", 0.000001, 0.000002)
+    raw.intelligence_index, raw.coding_index = intelligence, coding
+    return [raw]
+
+
+def test_confirming_an_unchanged_value_updates_its_verified_date_only(db_session):
+    items = [_offering("Acme", "Acme One", "acme/one", 0.000001, 0.000002)]
+    ingest(db_session, "TestHost", ProviderType.HOST.value, items, _evidence(db_session))
+    row = _rows(db_session, "max_context_tokens")[0]
+    old = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)
+    row.observed_at = row.last_verified_at = old
+    db_session.commit()
+
+    summary = ingest(db_session, "TestHost", ProviderType.HOST.value, items, _evidence(db_session))
+
+    rows = _rows(db_session, "max_context_tokens")
+    assert summary.measurements_written == 0 and len(rows) == 1
+    assert _utc(rows[0].observed_at) == old  # when the value took this form
+    assert dt.datetime.now(dt.timezone.utc) - _utc(rows[0].last_verified_at) < dt.timedelta(minutes=1)
+
+
+def test_a_score_its_source_stopped_publishing_is_withdrawn_once(db_session):
+    """OpenRouter dropped coding_index and agentic_index for every model;
+    the last value must not be ranked on forever."""
+    ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(50, 40), _evidence(db_session))
+    summary = ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(50, None), _evidence(db_session))
+    assert summary.measurements_withdrawn == 1 and summary.measurements_written == 0
+
+    first, withdrawn = _rows(db_session, "coding_index")
+    assert first.value == {"raw": 40} and first.status == "supported"  # history is kept
+    assert withdrawn.status == "unknown" and withdrawn.value is None and "no longer publishes" in withdrawn.missing_reason
+    assert [m.status for m in _rows(db_session, "intelligence_index")] == ["supported"]
+
+    again = ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(50, None), _evidence(db_session))
+    assert again.measurements_withdrawn == 0 and len(_rows(db_session, "coding_index")) == 2
+
+    back = ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(50, 40), _evidence(db_session))
+    assert back.measurements_written == 1
+    assert _rows(db_session, "coding_index")[-1].status == "supported"
+
+
+def test_a_score_that_was_never_published_writes_nothing(db_session):
+    summary = ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(None, None), _evidence(db_session))
+    assert summary.measurements_withdrawn == 0 and _rows(db_session, "coding_index") == []
+
+
+def test_sources_that_disagree_are_marked_conflicting_until_they_agree(db_session):
+    ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(None, None), _evidence(db_session))
+    offering = db_session.execute(select(Offering)).scalar_one()
+    start = dt.datetime.now(dt.timezone.utc)
+
+    def write(uri, value, minutes):
+        wrote = write_measurement_if_changed(
+            db_session, offering.id, "knowledge_cutoff", value, "supported", _source(db_session, uri).id,
+            start + dt.timedelta(minutes=minutes),
+        )
+        db_session.commit()
+        return wrote
+
+    write("https://a.invalid", "2026-01", 0)
+    write("https://b.invalid", "2026-05", 1)
+    latest = _rows(db_session, "knowledge_cutoff")[-1]
+    assert latest.status == "conflicting"
+    assert "2026-01" in latest.missing_reason and "https://a.invalid" in latest.missing_reason
+
+    write("https://a.invalid", "2026-01", 2)  # the first source repeats itself: still a conflict, not a win
+    assert _rows(db_session, "knowledge_cutoff")[-1].status == "conflicting"
+    assert write("https://a.invalid", "2026-01", 3) is False  # and no new row on every later run
+    assert write("https://b.invalid", "2026-05", 4) is False
+
+    write("https://b.invalid", "2026-01", 5)
+    latest = _rows(db_session, "knowledge_cutoff")[-1]
+    assert latest.status == "supported" and latest.value == {"raw": "2026-01"} and latest.missing_reason is None
+
+
+def test_a_source_that_went_quiet_no_longer_counts_as_disagreeing(db_session):
+    """E.g. a connector's address changed: the old address must not keep the
+    new one's value marked as conflicting."""
+    ingest(db_session, "TestHost", ProviderType.HOST.value, _indexed(None, None), _evidence(db_session))
+    offering = db_session.execute(select(Offering)).scalar_one()
+    now = dt.datetime.now(dt.timezone.utc)
+    for uri, value, at in (("https://old.invalid", 1, now - dt.timedelta(days=30)), ("https://new.invalid", 2, now)):
+        write_measurement_if_changed(db_session, offering.id, "parameter_count", value, "supported", _source(db_session, uri).id, at)
+        db_session.commit()
+    assert _rows(db_session, "parameter_count")[-1].status == "supported"

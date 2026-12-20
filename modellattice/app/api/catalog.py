@@ -1,6 +1,7 @@
 """GET /v1/models, /v1/offerings, /v1/compare, /v1/alternatives,
 /v1/offerings/{id}/regression and POST /v1/estimate-cost (v0.2 Section
 8.1)."""
+import dataclasses
 import datetime as dt
 import uuid
 
@@ -8,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.connection_registry import connection_info_for
+from app.connection_registry import connection_for
 from app.db import get_db
 from app.models.catalog import Model, Offering
 from app.monitoring.regression import check_regression
@@ -42,7 +43,7 @@ def list_offerings(
             continue
         if lifecycle and o.lifecycle != lifecycle:
             continue
-        info = connection_info_for(o.provider.name)
+        connection = connection_for(o.provider.name, o.provider_model_name)
         out.append(
             OfferingOut(
                 id=o.id,
@@ -55,13 +56,7 @@ def list_offerings(
                 provider_name=o.provider.name,
                 model_family=o.model.family,
                 model_version=o.model.version,
-                connection=(
-                    ConnectionOut(
-                        api_base_url=info.api_base_url, model_id=o.provider_model_name,
-                        auth_scheme=info.auth_scheme, docs_url=info.docs_url,
-                    )
-                    if info else None
-                ),
+                connection=ConnectionOut(**connection) if connection else None,
             )
         )
     return out
@@ -141,6 +136,7 @@ def compare_offerings(
                 "eval_age_days": c.eval_age_days,
                 "eval_stale": c.eval_stale,
                 "is_free_variant": c.is_free_variant,
+                "same_model_evaluation": c.same_model.as_dict() if c.same_model else None,
             },
             "evidence": c.evidence,
         }
@@ -175,10 +171,7 @@ def compare_offerings(
                 "mode": mode,
                 "composite_score": r.composite_score,
                 "coverage": r.coverage,
-                "capability_scores": [
-                    {"attribute_key": s.attribute_key, "raw_value": s.raw_value, "normalized_score": s.normalized_score}
-                    for s in r.dimension_scores
-                ],
+                "capability_scores": [dataclasses.asdict(s) for s in r.dimension_scores],
             }
         )
     return out

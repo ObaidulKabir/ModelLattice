@@ -3,7 +3,9 @@ explanation (v0.1 Section 8.2; v0.2 Sections 5.2 and 8.2).
 
 Decision logic, in order, matching v0.1 Section 8.2:
 1. Hard eligibility filters first. A candidate failing one is excluded
-   outright, never rescued by a high score elsewhere.
+   outright, never rescued by a high score elsewhere. A limit that can't be
+   checked, because there is no evidence, is named on the candidate and
+   ranks it below those whose limits were all checked.
 2. Discover remaining candidates' quality and cost evidence.
 3. Compute the Pareto-efficient frontier over (cost, quality) among
    candidates with both known; candidates with incomplete evidence are kept
@@ -19,10 +21,11 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models.catalog import Deployment, Offering
+from app.connection_registry import REGIONAL_SERVICES, connection_for
+from app.models.catalog import Offering
 from app.models.measurement import Measurement
 from app.models.types import MeasurementStatus, OfferingLifecycle, SubjectType
-from app.schemas.recommend import Constraints
+from app.schemas.recommend import Constraints, Workload
 from app.services.cost import estimate_cost_per_1k_tasks
 from app.services.ranking import (
     COST_KEY,
@@ -32,7 +35,8 @@ from app.services.ranking import (
     rank_sort_key,
 )
 from app.services.ranking import latest_measurement as _latest_measurement
-from app.services.variants import is_free_offering
+from app.services.ranking import numeric_value
+from app.services.variants import is_batch_variant, is_free_offering
 
 INELIGIBLE_LIFECYCLES = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
 
@@ -79,6 +83,49 @@ def quality_fields(quality_m: Measurement | None, now: dt.datetime | None = None
 
 
 @dataclasses.dataclass
+class SameModelEvaluation:
+    """The best-evidenced score of the same model on another offering."""
+
+    offering_id: uuid.UUID
+    provider_name: str
+    quality: QualityFields
+
+    def as_dict(self) -> dict:
+        q = self.quality
+        return {
+            "offering_id": self.offering_id, "provider_name": self.provider_name, "score": q.score,
+            "ci_low": q.ci[0], "ci_high": q.ci[1], "maturity": q.maturity, "sample_size": q.sample_size,
+            "eval_age_days": q.eval_age_days,
+        }
+
+
+def same_model_evaluations(db: Session, task_profile: str | None) -> dict[uuid.UUID, SameModelEvaluation]:
+    """Per model id, its evaluation for this task profile from the offering
+    with the most scored tasks. An offering without its own score can point
+    to it, instead of looking as if nothing were known about the model."""
+    if task_profile is None:
+        return {}
+    by_offering: dict[uuid.UUID, tuple[Offering, list[Measurement]]] = {}
+    for m, offering in db.execute(
+        select(Measurement, Offering)
+        .join(Offering, Offering.id == Measurement.subject_id)
+        .where(Measurement.subject_type == SubjectType.OFFERING.value, Measurement.attribute_key == "task_quality_score")
+        .options(selectinload(Offering.provider))
+    ):
+        by_offering.setdefault(offering.id, (offering, []))[1].append(m)
+
+    best: dict[uuid.UUID, SameModelEvaluation] = {}
+    for offering, rows in by_offering.values():
+        q = quality_fields(_latest_measurement(rows, "task_quality_score", task_profile))
+        if q.score is None:
+            continue
+        current = best.get(offering.model_id)
+        if current is None or (q.sample_size or 0) > (current.quality.sample_size or 0):
+            best[offering.model_id] = SameModelEvaluation(offering.id, offering.provider.name, q)
+    return best
+
+
+@dataclasses.dataclass
 class Candidate:
     offering: Offering
     provider_name: str
@@ -96,6 +143,9 @@ class Candidate:
     coverage: float | None = None
     eval_stale: bool | None = None
     is_free_variant: bool = False
+    unverified: list[str] = dataclasses.field(default_factory=list)  # limits with no evidence to check them against
+    same_model: SameModelEvaluation | None = None  # only when quality_score is None
+    connection: dict | None = None
 
 
 @dataclasses.dataclass
@@ -114,44 +164,91 @@ class RecommendResult:
 
 
 def _check_hard_constraints(
-    offering: Offering, constraints: Constraints, cost_per_1k: float | None, p95_latency_ms: float | None
-) -> str | None:
-    """Returns an exclusion reason string, or None if the offering passes
-    every hard constraint that could actually be evaluated."""
-    if offering.lifecycle in INELIGIBLE_LIFECYCLES:
-        return f"lifecycle: {offering.lifecycle}"
+    offering: Offering, constraints: Constraints, workload: Workload | None,
+    cost_per_1k: float | None, p95_latency_ms: float | None, context_tokens: float | None,
+) -> tuple[str | None, list[str]]:
+    """Returns (exclusion reason or None, limits that could not be checked).
 
-    if constraints.excluded_providers and offering.provider.name in constraints.excluded_providers:
-        return "provider explicitly excluded by request"
+    Missing evidence is "unknown", not a failure (v0.1 Section 5.1), so it
+    doesn't exclude - but the caller must be told, or a limit nothing was
+    checked against reads as a limit that was met."""
+    features = offering.api_features or {}
+    unverified: list[str] = []
+
+    if offering.lifecycle in INELIGIBLE_LIFECYCLES:
+        return f"lifecycle: {offering.lifecycle}", []
+    if is_batch_variant(offering):
+        return "batch-only listing: it accepts batch jobs, not ordinary chat requests", []
+
+    if offering.provider.name.casefold() in {name.casefold() for name in constraints.excluded_providers}:
+        return "provider explicitly excluded by request", []
 
     if constraints.data_residency:
         allowed = set(constraints.data_residency)
         regions = {d.data_residency for d in offering.deployments if d.data_residency}
         if not regions:
-            return "residency: no deployment residency information on file"
+            return "residency: no deployment residency information on file", []
         if not (regions & allowed):
-            return f"residency: only {sorted(regions)} available, required one of {sorted(allowed)}"
+            return f"residency: only {sorted(regions)} available, required one of {sorted(allowed)}", []
 
     if constraints.no_training_on_inputs:
-        flag = (offering.api_features or {}).get("no_training_on_inputs")
-        if flag is not True:
-            return "no_training_on_inputs: not confirmed for this offering"
+        if features.get("no_training_on_inputs") is not True:
+            return "no_training_on_inputs: not confirmed for this offering", []
+        service = REGIONAL_SERVICES.get(offering.provider.name)
+        if constraints.data_residency and service is not None:
+            return (
+                f"no_training_on_inputs: confirmed for the {service.general_service}, but not for {service.name}, "
+                "which the residency requirement needs"
+            ), []
 
     for feature in constraints.requires:
-        if not (offering.api_features or {}).get(feature):
-            return f"missing required feature: {feature}"
+        if features.get(feature) is None:
+            return f"required feature not confirmed for this offering: {feature}", []
+        if not features[feature]:
+            return f"missing required feature: {feature}", []
 
-    # Only enforce numeric ceilings when we actually have the evidence;
-    # missing evidence is "unknown", not a failure (v0.1 Section 5.1).
-    if constraints.max_cost_per_1k_tasks_usd is not None and cost_per_1k is not None:
-        if cost_per_1k > constraints.max_cost_per_1k_tasks_usd:
-            return f"cost ${cost_per_1k:.2f} per 1k tasks exceeds ceiling ${constraints.max_cost_per_1k_tasks_usd:.2f}"
+    for name, wanted, known in (
+        ("input_modalities", constraints.input_modalities, offering.model.modalities),
+        ("output_modalities", constraints.output_modalities, features.get("output_modalities")),
+    ):
+        if not wanted:
+            continue
+        if not known:
+            unverified.append(name)
+        elif missing := sorted(set(wanted) - set(known)):
+            return f"{name}: no {', '.join(missing)} (has {', '.join(sorted(known))})", []
 
-    if constraints.max_p95_latency_ms is not None and p95_latency_ms is not None:
-        if p95_latency_ms > constraints.max_p95_latency_ms:
-            return f"p95 latency {p95_latency_ms:.0f} ms exceeds ceiling {constraints.max_p95_latency_ms} ms"
+    task_tokens = workload.avg_input_tokens + workload.avg_output_tokens if workload else 0
+    if context_tokens is None:
+        if constraints.min_context_tokens is not None:
+            unverified.append("min_context_tokens")
+    elif constraints.min_context_tokens is not None and context_tokens < constraints.min_context_tokens:
+        return f"context window {context_tokens:,.0f} tokens is below the required {constraints.min_context_tokens:,}", []
+    elif context_tokens < task_tokens:
+        return f"context window {context_tokens:,.0f} tokens can't hold the typical task of {task_tokens:,}", []
 
-    return None
+    if constraints.max_cost_per_1k_tasks_usd is not None:
+        if cost_per_1k is None:
+            unverified.append("max_cost_per_1k_tasks_usd")
+        elif cost_per_1k > constraints.max_cost_per_1k_tasks_usd:
+            return f"cost ${cost_per_1k:.2f} per 1k tasks exceeds ceiling ${constraints.max_cost_per_1k_tasks_usd:.2f}", []
+
+    if constraints.max_p95_latency_ms is not None:
+        if p95_latency_ms is None:
+            unverified.append("max_p95_latency_ms")
+        elif p95_latency_ms > constraints.max_p95_latency_ms:
+            return f"p95 latency {p95_latency_ms:.0f} ms exceeds ceiling {constraints.max_p95_latency_ms} ms", []
+
+    return None, unverified
+
+
+def _residency_note(offering: Offering, regions: list[str]) -> str:
+    """What a residency match does and doesn't establish."""
+    note = f"residency: listed in {', '.join(regions) or 'a matching region'}; this shows where it can run, not a contractual guarantee"
+    service = REGIONAL_SERVICES.get(offering.provider.name)
+    if service is None:
+        return note + ". No regional address on file, so no connection is given"
+    return note + f". `connection` is {service.name}; the price is the {service.general_service}'s and may differ"
 
 
 def _pareto_rank(known: list[Candidate]) -> list[Candidate]:
@@ -178,6 +275,12 @@ def _pareto_rank(known: list[Candidate]) -> list[Candidate]:
     return frontier + dominated
 
 
+def _checked_first(ordered: list[Candidate]) -> list[Candidate]:
+    """Keeps the policy's order, but a candidate whose hard limits were all
+    checked comes before one that only might meet them."""
+    return sorted(ordered, key=lambda c: len(c.unverified))
+
+
 def _policy_sort_key(policy: str):
     big = float("inf")
 
@@ -200,8 +303,12 @@ def build_recommendation(
     dimensions: list[DimensionWeight] | None = None,
     mode: str = "relative",
     include_free_variants: bool = False,
+    workload: Workload | None = None,
 ) -> RecommendResult:
     exclude_offering_ids = exclude_offering_ids or set()
+    assumed = workload or Workload()
+    tokens = (assumed.avg_input_tokens, assumed.avg_output_tokens)
+    evaluated_models = same_model_evaluations(db, task_profile)
 
     offerings = (
         db.execute(
@@ -232,13 +339,17 @@ def build_recommendation(
         provider_name = offering.provider.name
         model_name = offering.model.canonical_name
 
-        cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id)
+        cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id, *tokens)
 
         o_measurements = measurements_by_offering.get(offering.id, [])
         latency_m = _latest_measurement(o_measurements, "p95_latency_ms", task_profile)
-        p95_latency_ms = (latency_m.value or {}).get("raw") if latency_m else None
+        p95_latency_ms = numeric_value(latency_m)
+        context_m = _latest_measurement(o_measurements, "max_context_tokens", None)
+        context_tokens = numeric_value(context_m) if context_m else (offering.limits or {}).get("max_context_tokens")
 
-        reason = _check_hard_constraints(offering, constraints, cost_per_1k, p95_latency_ms)
+        reason, unverified = _check_hard_constraints(
+            offering, constraints, workload, cost_per_1k, p95_latency_ms, context_tokens
+        )
         free = is_free_offering(offering, cost_per_1k)
         if reason is None and not include_free_variants and free:
             reason = "free variant: priced at $0 (usually rate-limited), which skews cost ranking (set include_free_variants=true to include)"
@@ -250,8 +361,17 @@ def build_recommendation(
 
         q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
         evidence: list[str] = []
-        why: list[str] = ["meets all hard constraints evaluated for this request"]
+        if unverified:
+            why = [f"NOT checked, no evidence on file: {', '.join(unverified)}", "meets every other hard constraint in this request"]
+        else:
+            why = ["meets all hard constraints in this request"]
 
+        regions = None
+        if constraints.data_residency:
+            regions = sorted({d.region for d in offering.deployments if d.region and d.data_residency in constraints.data_residency})
+            why.append(_residency_note(offering, regions))
+
+        same_model = evaluated_models.get(offering.model_id) if q.score is None else None
         if q.measurement_id is not None:
             evidence.append(f"measurement:{q.measurement_id}")
             if q.maturity != "S3":
@@ -263,6 +383,11 @@ def build_recommendation(
                 why.append(f"quality evaluation is {q.eval_age_days} days old (stale: older than {STALE_EVAL_DAYS} days)")
         else:
             why.append("no platform evaluation on file yet for this task profile (quality: not evaluated)")
+        if same_model is not None:
+            why.append(
+                f"the same model scored {same_model.quality.score:.2f} on {same_model.quality.sample_size} tasks "
+                f"through {same_model.provider_name}; not used in this ranking"
+            )
 
         if cost_per_1k is not None:
             evidence.append(f"pricing:{offering.id}")
@@ -285,6 +410,9 @@ def build_recommendation(
                 is_free_variant=free,
                 evidence=evidence,
                 why=why,
+                unverified=unverified,
+                same_model=same_model,
+                connection=connection_for(provider_name, offering.provider_model_name, regions),
             )
         )
 
@@ -298,9 +426,9 @@ def build_recommendation(
         precomputed = {COST_KEY: {c.offering.id: c.cost_per_1k_tasks_usd for c in candidates}}
         ranked = rank_offerings(
             db, [c.offering for c in candidates], weights, mode, task_profile=task_profile,
-            precomputed_values=precomputed,
+            precomputed_values=precomputed, tokens=tokens,
         )
-        ordered = sorted(candidates, key=lambda c: rank_sort_key(ranked[c.offering.id]))
+        ordered = _checked_first(sorted(candidates, key=lambda c: rank_sort_key(ranked[c.offering.id])))
         for c in ordered:
             r = ranked[c.offering.id]
             c.capability_scores = r.dimension_scores
@@ -338,7 +466,7 @@ def build_recommendation(
     elif policy == "quality_first":
         ranked_known = sorted(ranked_known, key=lambda c: c.quality_score, reverse=True)
 
-    ordered = ranked_known + unknown
+    ordered = _checked_first(ranked_known + unknown)
 
     for c in ordered:
         c.why.append(f"policy: {policy}")
@@ -377,6 +505,7 @@ def evaluate_offerings(
     for m in measurements:
         by_offering.setdefault(m.subject_id, []).append(m)
 
+    evaluated_models = same_model_evaluations(db, task_profile)
     out = []
     for offering in offerings:
         cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id)
@@ -404,6 +533,8 @@ def evaluate_offerings(
                 is_free_variant=is_free_offering(offering, cost_per_1k),
                 evidence=evidence,
                 why=[],
+                same_model=evaluated_models.get(offering.model_id) if q.score is None else None,
+                connection=connection_for(offering.provider.name, offering.provider_model_name),
             )
         )
     return out

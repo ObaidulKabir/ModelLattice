@@ -13,8 +13,9 @@ a run as deprecated rather than deleting them.
 import dataclasses
 import datetime as dt
 import uuid
+from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import Row, select
 from sqlalchemy.orm import Session
 
 from app.models.catalog import Model, Offering, Provider
@@ -69,6 +70,7 @@ class IngestSummary:
     offerings_created: int = 0
     price_points_written: int = 0
     measurements_written: int = 0
+    measurements_withdrawn: int = 0
     offerings_deprecated: int = 0
     offerings_reactivated: int = 0
 
@@ -143,17 +145,40 @@ def upsert_price(db: Session, offering_id: uuid.UUID, price_type: str, amount_pe
     return True
 
 
-def _latest_measurement(db: Session, subject_id: uuid.UUID, attribute_key: str, subject_type: str = SubjectType.OFFERING.value) -> Measurement | None:
+# Connectors run every 6 hours. A source that hasn't repeated its value for
+# this long no longer counts as disagreeing: it was dropped, or its address
+# changed, and it must not keep a live source's value marked as conflicting.
+SOURCE_CURRENT_DAYS = 7
+
+
+def _is_current(row: Measurement, now: dt.datetime) -> bool:
+    confirmed = row.last_verified_at or row.observed_at
+    if confirmed is None:
+        return False
+    if confirmed.tzinfo is None:  # SQLite (tests) drops the timezone
+        confirmed = confirmed.replace(tzinfo=dt.timezone.utc)
+    return now - confirmed <= dt.timedelta(days=SOURCE_CURRENT_DAYS)
+
+
+def _source_key(evidence: EvidenceSource | None) -> tuple[str | None, str | None]:
+    """Which source a piece of evidence came from. Every connector run adds
+    its own EvidenceSource row, so the row id can't answer that."""
+    return (evidence.type, evidence.uri) if evidence else (None, None)
+
+
+def _history(db: Session, subject_id: uuid.UUID, attribute_key: str, subject_type: str) -> Sequence[Row]:
+    """(Measurement, its EvidenceSource or None) for every row of one
+    attribute of one subject, newest first."""
     return db.execute(
-        select(Measurement)
+        select(Measurement, EvidenceSource)
+        .outerjoin(EvidenceSource, EvidenceSource.id == Measurement.evidence_id)
         .where(
             Measurement.subject_type == subject_type,
             Measurement.subject_id == subject_id,
             Measurement.attribute_key == attribute_key,
         )
         .order_by(Measurement.observed_at.desc())
-        .limit(1)
-    ).scalar_one_or_none()
+    ).all()
 
 
 def write_measurement_if_changed(
@@ -163,19 +188,47 @@ def write_measurement_if_changed(
     """Append-only, but not noisily so: a fresh row is only written when
     the value or status actually differs from the latest one on file.
     Otherwise a connector re-run on an unchanged catalog would duplicate
-    every measurement every time with zero new information.
+    every measurement every time with zero new information. An unchanged
+    value gets a new `last_verified_at` instead.
+
+    "Latest" means the latest from the SAME source. If another current
+    source's latest value differs, the row is written as CONFLICTING, which
+    readers treat as unknown: whichever connector ran last must not win
+    silently. Once the sources agree again, the next run writes a normal row.
 
     `subject_type` defaults to Offering (every existing caller writes
     per-offering attributes); pass SubjectType.MODEL.value for an
     attribute that belongs to the canonical Model itself regardless of
     which host serves it (e.g. parameter count - app/connectors/epoch_ai.py)."""
-    latest = _latest_measurement(db, subject_id, attribute_key, subject_type)
-    if latest is not None and latest.status == status and (latest.value or {}).get("raw") == value:
+    history = _history(db, subject_id, attribute_key, subject_type)
+    latest_by_source: dict[tuple, tuple[Measurement, EvidenceSource | None]] = {}
+    for row, evidence in history:
+        latest_by_source.setdefault(_source_key(evidence), (row, evidence))
+    own, _ = latest_by_source.pop(_source_key(db.get(EvidenceSource, evidence_id)), (None, None))
+
+    disagreeing = [
+        (row, evidence) for row, evidence in latest_by_source.values()
+        if row.status != MeasurementStatus.UNKNOWN.value and (row.value or {}).get("raw") != value and _is_current(row, now)
+    ]
+    reason = None
+    if disagreeing:
+        status = MeasurementStatus.CONFLICTING.value
+        reason = "another source disagrees: " + "; ".join(
+            f"{(row.value or {}).get('raw')} ({evidence.uri if evidence else 'source not recorded'})" for row, evidence in disagreeing
+        )
+
+    unchanged = own is not None and own.status == status and (own.value or {}).get("raw") == value
+    # Readers take the newest row. If that is another source's withdrawal, this
+    # still-valid value needs a newer row to be seen.
+    hidden = bool(history) and history[0][0] is not own and history[0][0].status == MeasurementStatus.UNKNOWN.value
+    if unchanged and not hidden:
+        own.last_verified_at = now
         return False
     db.add(
         Measurement(
             subject_type=subject_type, subject_id=subject_id, attribute_key=attribute_key,
-            value={"raw": value}, status=status, context={}, evidence_id=evidence_id, observed_at=now,
+            value={"raw": value}, status=status, missing_reason=reason, context={}, evidence_id=evidence_id,
+            observed_at=now, last_verified_at=now,
         )
     )
     return True
@@ -191,6 +244,27 @@ def write_feature_measurement(
     return write_measurement_if_changed(db, subject_id, attribute_key, supported, status, evidence_id, now, subject_type)
 
 
+# Scores the catalog passes on from a third party (RawOffering's *_index fields).
+_BENCHMARK_KEYS = ("intelligence_index", "coding_index", "agentic_index")
+
+
+def _published_benchmarks(db: Session, host_provider_id: uuid.UUID) -> set[tuple[uuid.UUID, str]]:
+    """(offering, score) pairs whose newest row still holds a value, so that
+    a score its source has stopped publishing can be withdrawn."""
+    newest: dict[tuple[uuid.UUID, str], str] = {}
+    for subject_id, key, status in db.execute(
+        select(Measurement.subject_id, Measurement.attribute_key, Measurement.status)
+        .join(Offering, Offering.id == Measurement.subject_id)
+        .where(
+            Measurement.subject_type == SubjectType.OFFERING.value, Measurement.attribute_key.in_(_BENCHMARK_KEYS),
+            Offering.provider_id == host_provider_id,
+        )
+        .order_by(Measurement.observed_at.desc())
+    ):
+        newest.setdefault((subject_id, key), status)
+    return {pair for pair, status in newest.items() if status != MeasurementStatus.UNKNOWN.value}
+
+
 def ingest(db: Session, host_provider_name: str, host_provider_type: str, items: list[RawOffering], evidence: EvidenceSource) -> IngestSummary:
     now = dt.datetime.now(dt.timezone.utc)
     summary = IngestSummary(host_provider=host_provider_name)
@@ -198,9 +272,10 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
     host_provider = _get_or_create_provider(db, host_provider_name, host_provider_type)
     db.flush()
     seen_offering_ids: set[uuid.UUID] = set()
+    published_benchmarks = _published_benchmarks(db, host_provider.id)
 
     # Lazily created only if at least one item actually carries a benchmark
-    # score - a separate THIRD_PARTY evidence row, since Artificial
+    # score, or lost one - a separate THIRD_PARTY evidence row, since Artificial
     # Analysis (not this connector's own host) produced these numbers.
     benchmark_evidence: EvidenceSource | None = None
 
@@ -271,12 +346,20 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
                 MeasurementStatus.SUPPORTED.value, evidence.id, now,
             )
 
-        for attr_key, index_value in (
-            ("intelligence_index", raw.intelligence_index),
-            ("coding_index", raw.coding_index),
-            ("agentic_index", raw.agentic_index),
-        ):
-            if index_value is not None:
+        for attr_key in _BENCHMARK_KEYS:
+            index_value = getattr(raw, attr_key)
+            if index_value is None and (offering.id, attr_key) in published_benchmarks:
+                # Without this, a discontinued score would be ranked on forever.
+                db.add(
+                    Measurement(
+                        subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key=attr_key,
+                        value=None, status=MeasurementStatus.UNKNOWN.value, context={},
+                        missing_reason="its source no longer publishes this score",
+                        evidence_id=_benchmark_evidence().id, observed_at=now, last_verified_at=now,
+                    )
+                )
+                summary.measurements_withdrawn += 1
+            elif index_value is not None:
                 written += write_measurement_if_changed(
                     db, offering.id, attr_key, index_value, MeasurementStatus.SUPPORTED.value,
                     _benchmark_evidence().id, now,

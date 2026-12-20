@@ -319,3 +319,22 @@ def test_find_alternatives_resolves_both_directions(db_session):
     assert len(alts_from_mini) == 1
     assert alts_from_mini[0]["direction"] == "reverse"
     assert alts_from_mini[0]["target_offering_id"] == off_base.id
+
+
+def test_alternative_is_shown_through_a_listing_that_can_be_called(db_session):
+    """The same model is often listed twice, once for batch jobs only."""
+    from app.services.alternatives import _representative_offering_id
+
+    host = Provider(name="Host", type="host")
+    db_session.add(host)
+    db_session.flush()
+    model = Model(family="One", developer_id=host.id, modalities=["text"])
+    db_session.add(model)
+    db_session.flush()
+    ids = {}
+    for slug in ("acme/one:batch", "acme/one"):
+        o = Offering(model_id=model.id, provider_id=host.id, provider_model_name=slug, lifecycle="generally_available")
+        db_session.add(o)
+        db_session.flush()
+        ids[slug] = o.id
+    assert _representative_offering_id(db_session, model.id) == ids["acme/one"]

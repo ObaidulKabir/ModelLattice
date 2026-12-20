@@ -10,18 +10,20 @@ from sqlalchemy.orm import Session
 from app.models.catalog import Offering
 from app.models.relationship import Relationship
 from app.services.recommender import evaluate_offerings
+from app.services.variants import is_batch_variant
 
 
 def _representative_offering_id(db: Session, model_id: uuid.UUID) -> uuid.UUID | None:
     """A model-level relationship (e.g. a naming-convention tier edge)
     names a Model, which may expose several Offerings (different hosts,
     or free/paid tiers of the same host). Picks one to show: prefer a
-    generally-available offering, else any."""
+    generally-available offering that isn't batch-only, else any."""
     rows = db.execute(select(Offering).where(Offering.model_id == model_id)).scalars().all()
     if not rows:
         return None
-    ga = [o for o in rows if o.lifecycle == "generally_available"]
-    return (ga or rows)[0].id
+    callable_rows = [o for o in rows if not is_batch_variant(o)] or rows
+    ga = [o for o in callable_rows if o.lifecycle == "generally_available"]
+    return (ga or callable_rows)[0].id
 
 
 def find_alternatives(db: Session, offering: Offering) -> list[dict]:
