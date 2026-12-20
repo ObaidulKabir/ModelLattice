@@ -122,9 +122,13 @@ app/connectors/
                     directly over plain HTTP (no browser needed in any
                     of the three, though each page turned out to embed
                     its data completely differently - compact JSON
-                    arrays, a plain HTML table, and a markdown-template
-                    format, respectively) and cross-checks it against
-                    OpenRouter's resale pricing for the same models.
+                    arrays, a plain HTML table, and HTML-escaped tables
+                    inside a markdown page, respectively - Google moved
+                    to that from a markdown-template format in 2026-12) and
+                    cross-checks it against OpenRouter's resale pricing
+                    for the same models. A page that loads but yields
+                    no rows (its layout changed) is reported as a
+                    FAILED connector run, never as a quiet success.
                     Every parsing rule was empirically confirmed against
                     models already priced via OpenRouter before being
                     trusted (7 for Anthropic, 5 for Google, 4 for

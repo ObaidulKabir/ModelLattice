@@ -1,7 +1,9 @@
 """The single list of registered source connectors, and a shared
 `run_connector()` that fetches + ingests one of them with errors
 captured rather than raised - so a scheduler running several connectors
-back to back can isolate one failure without aborting the rest.
+back to back can isolate one failure without aborting the rest. A fetch
+that returns an empty list (a page whose layout changed, so nothing
+parsed) counts as a failure too, for every connector.
 
 Used by both scripts/run_connectors.py (manual, one-off) and
 app/scheduler.py (periodic). Each entry's `fetch` returns
@@ -120,6 +122,14 @@ def run_connector(name: str) -> ConnectorRunResult:
         items, raw_text, content_hash = cfg["fetch"]()
     except Exception as e:  # network error, HTTP error, parse error - never crash the caller
         return ConnectorRunResult(name=name, ok=False, error=f"fetch failed: {e}")
+    if isinstance(items, list) and not items:
+        # A page that still loads but no longer parses (its layout changed)
+        # gives an empty list, not an exception. That is a failed run: an
+        # "ok" with 0 rows would silently stop refreshing prices and tell
+        # nobody. No EvidenceSource is written for it either.
+        return ConnectorRunResult(
+            name=name, ok=False, error=f"fetch found no rows at {cfg['url']} - the page may have changed format",
+        )
 
     db = SessionLocal()
     try:
