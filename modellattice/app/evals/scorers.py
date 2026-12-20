@@ -6,6 +6,7 @@ values, never by asking another model whether it "looks right".
 """
 import dataclasses
 import json
+import os
 import re
 import subprocess
 import sys
@@ -114,12 +115,31 @@ def score_structured_extraction(completion: str, schema: dict, gold: dict) -> Sc
 # code-edit: real pytest execution in an isolated subprocess
 # ---------------------------------------------------------------------
 
+# All that model-written code gets of this process's environment: what Python
+# needs to start, and nothing else. The worker's environment holds the
+# OpenRouter key, the database URL and the admin password. Names are allowed,
+# not blocked, so a secret added later is left out without touching this list.
+_SANDBOX_ENV_NAMES = (
+    "PATH", "LD_LIBRARY_PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+)
+
+
+def _sandbox_env() -> dict[str, str]:
+    return {name: os.environ[name] for name in _SANDBOX_ENV_NAMES if name in os.environ}
+
+
 def score_code_edit(completion: str, test_code: str, scratch_root: Path | None = None, timeout_s: int = 10) -> ScoreResult:
     """Writes the candidate's corrected module and the task's real pytest
     file into a fresh, empty temp directory and actually runs pytest
     against it as a subprocess - genuine dynamic execution, not a
     simulated pass/fail. Untrusted model output: isolated cwd, a short
-    timeout, and Python's isolated mode (-I) with no bytecode cache."""
+    timeout, none of this process's secrets in its environment, and
+    Python's isolated mode (-I) with no bytecode cache.
+
+    This is not a full sandbox. The code runs as the same user, so it can
+    still use the network and read files that user can read (a local .env,
+    or on Linux the parent's /proc entry). Closing that needs a separate
+    user or container."""
     candidate_code = _strip_code_fences(completion)
 
     base = scratch_root or Path(tempfile.gettempdir())
@@ -133,6 +153,7 @@ def score_code_edit(completion: str, test_code: str, scratch_root: Path | None =
             proc = subprocess.run(
                 [sys.executable, "-I", "-B", "-m", "pytest", "-q", "--no-header", "test_solution.py"],
                 cwd=str(run_dir),
+                env=_sandbox_env(),
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,

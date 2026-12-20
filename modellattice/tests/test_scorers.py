@@ -45,6 +45,17 @@ def test_code_edit_strips_markdown_fences():
     assert result.passed is True
 
 
+def test_code_edit_hides_the_workers_secrets_from_model_written_code(monkeypatch):
+    """The worker's environment holds keys. An unknown name must be hidden
+    too: the list says what is allowed, not what is blocked."""
+    hidden = ("OPENROUTER_API_KEY", "DATABASE_URL", "ADMIN_PASSWORD", "A_SECRET_ADDED_LATER")
+    for name in hidden:
+        monkeypatch.setenv(name, "dummy")
+    code = f"import os\nseen = [n for n in {hidden!r} if n in os.environ]\n"
+    result = score_code_edit(code, "import solution\n\ndef test_nothing_leaks():\n    assert solution.seen == []\n")
+    assert result.passed is True, result.detail
+
+
 def test_code_edit_timeout_is_enforced():
     task = next(t for t in code_edit_v1.TASKS if t["id"] == "task_001")
     infinite_loop = "def divide(a, b):\n    while True:\n        pass\n"
