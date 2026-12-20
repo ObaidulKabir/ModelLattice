@@ -13,7 +13,11 @@ Two independent axes, deliberately kept separate:
   candidate answered but scored poorly on is a quality result (D07),
   tracked via task_quality_score elsewhere - it is not a reliability
   failure, and conflating the two would misreport a provider outage as
-  "the model got worse at reasoning" or vice versa.
+  "the model got worse at reasoning" or vice versa. For eval results the
+  test is whether the attempt has a SCORE: the runner leaves it empty
+  exactly when a call gave nothing to grade. `raw["error"]` can't be used,
+  because the scorers also put a wrong answer's reason there ("invalid_json",
+  "wrong_tool", ...).
 
 Two real evidence sources, used together by default:
 - `eval_result` rows (from the evaluation runner, app/evals/runner.py) -
@@ -84,9 +88,7 @@ def _eval_result_samples(db: Session, offering_id: uuid.UUID, task_profile: str 
     for result, key, version in rows:
         if task_profile and f"{key}@{version}" != task_profile:
             continue
-        raw = result.raw or {}
-        is_error = bool(raw.get("error"))
-        samples.append(Sample(observed_at=_normalize_dt(result.created_at), latency_ms=result.latency_ms, is_error=is_error))
+        samples.append(Sample(observed_at=_normalize_dt(result.created_at), latency_ms=result.latency_ms, is_error=result.score is None))
     return samples
 
 
