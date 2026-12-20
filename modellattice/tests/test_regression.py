@@ -7,6 +7,7 @@ import datetime as dt
 
 import pytest
 
+from app.evals.scorers import score_structured_extraction, score_tool_use
 from app.models.catalog import Model, Offering, Provider
 from app.models.evaluation import EvalResult, EvalRun
 from app.models.feedback import FeedbackEvent
@@ -37,9 +38,10 @@ def _eval_result(db, offering, when, latency_ms, is_error=False, task_profile_ke
     run = EvalRun(task_profile_key=task_profile_key, task_profile_version=version, offering_id=offering.id, started_at=when)
     db.add(run)
     db.flush()
-    er = EvalResult(
-        eval_run_id=run.id, task_id="t", score=1.0, passed=True, cost_usd=0.0, latency_ms=latency_ms,
-        raw={"error": "boom"} if is_error else {"ok": True},
+    er = EvalResult(  # a failed call exactly as app/evals/runner.py records it: no score
+        eval_run_id=run.id, task_id="t", score=None if is_error else 1.0, passed=None if is_error else True,
+        cost_usd=0.0, latency_ms=latency_ms,
+        raw={"error": "boom", "infrastructure_failure": True} if is_error else {"ok": True},
     )
     db.add(er)
     db.commit()
@@ -126,6 +128,35 @@ def test_low_quality_score_is_not_an_error(db_session):
     result = check_regression(db_session, offering.id, window=WINDOW, source="eval", now=NOW)
     assert result.error_rate_regression is False
     assert result.recent.error_rate == 0.0
+
+
+def test_wrong_answers_are_not_errors_even_though_the_scorer_names_an_error(db_session):
+    """Uses the real scorers: each of these answers scores 0 and carries an
+    "error" reason in its detail, but the model was reached and replied."""
+    wrong = [
+        score_structured_extraction("not json", {"name": {"type": "string"}}, {"name": "x"}),
+        score_structured_extraction("[1]", {"name": {"type": "string"}}, {"name": "x"}),
+        score_tool_use([], "calculate", {"a": 1}),
+        score_tool_use([{"name": "other", "arguments": {}}], "calculate", {"a": 1}),
+    ]
+    assert all(w.score == 0.0 and w.detail["error"] for w in wrong)
+
+    offering = _offering(db_session)
+    for _ in wrong:
+        _eval_result(db_session, offering, NOW - WINDOW - dt.timedelta(hours=1), latency_ms=1000)
+    run = EvalRun(task_profile_key="demo", task_profile_version=1, offering_id=offering.id, started_at=NOW)
+    db_session.add(run)
+    db_session.flush()
+    for w in wrong:
+        db_session.add(EvalResult(
+            eval_run_id=run.id, task_id="t", score=w.score, passed=w.passed, cost_usd=0.0, latency_ms=1000,
+            raw=w.detail, created_at=NOW - dt.timedelta(hours=1),
+        ))
+    db_session.commit()
+
+    result = check_regression(db_session, offering.id, window=WINDOW, source="eval", now=NOW)
+    assert result.recent.n == len(wrong) and result.recent.error_rate == 0.0
+    assert result.error_rate_regression is False
 
 
 def test_insufficient_data_when_window_too_thin(db_session):

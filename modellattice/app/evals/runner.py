@@ -176,10 +176,11 @@ def _attempt(
             user_text = task["source"]
         completion = client.complete(system=bank.SYSTEM_PROMPT, user=user_text, max_tokens=bank.max_tokens, **bank.call_options)
 
-    if completion.error:
-        return _Attempt(None, "infrastructure", {"error": completion.error, "infrastructure_failure": True}, 0.0, completion.latency_ms)
-
+    # Costed before the error check: a failed call that reports its tokens was billed.
     cost = _estimate_call_cost(offering, db, completion.prompt_tokens, completion.completion_tokens) or 0.0
+    if completion.error:
+        return _Attempt(None, "infrastructure", {"error": completion.error, "infrastructure_failure": True}, cost, completion.latency_ms)
+
     if _is_truncated(completion, kind):
         return _Attempt(
             None, "truncated",
@@ -194,10 +195,10 @@ def _attempt(
     judge_completion = judge_client.complete(
         system=scorers.JUDGE_SYSTEM_PROMPT, user=bank.build_judge_prompt(task, completion.text), **bank.judge_options,
     )
+    cost += _estimate_call_cost(judge_offering, db, judge_completion.prompt_tokens, judge_completion.completion_tokens) or 0.0
     if judge_completion.error:
         failure_msg = f"judge_error: {judge_completion.error}"
     else:
-        cost += _estimate_call_cost(judge_offering, db, judge_completion.prompt_tokens, judge_completion.completion_tokens) or 0.0
         result = scorers.score_via_judge(judge_completion.text)
         if result.detail.get("error") != "invalid_judge_response":
             result.detail["candidate_answer"] = completion.text[:500]
@@ -234,7 +235,13 @@ def run_evaluation(
     reporting, cancellation); returning False stops the run. A stopped run
     keeps its EvalRun/EvalResult rows but publishes NO measurement: a
     partial result would otherwise become the offering's "latest" score
-    and could replace a complete, larger-sample one."""
+    and could replace a complete, larger-sample one.
+
+    Each attempt and the run's spend so far are committed as soon as the
+    attempt ends. If the process dies or an attempt raises, the money
+    already spent stays on record and counts against the weekly cap; only
+    the call in progress is lost. Such a run has no `finished_at` and, like
+    a stopped one, no measurement."""
     bank = load_bank(db, task_profile_key, task_profile_version)
     kind = bank.kind
     repeats = max(1, int(repeats))
@@ -303,6 +310,8 @@ def run_evaluation(
                     eval_run_id=run.id, task_id=task["id"], score=a.result.score, passed=a.result.passed,
                     cost_usd=round(a.cost, 6), latency_ms=a.latency_ms, raw={**a.result.detail, "repeat": rep},
                 ))
+            run.spent_usd = round(total_spent, 6)
+            db.commit()
             if checkpoint is not None and checkpoint() is False:
                 cancelled = True
                 break

@@ -39,6 +39,23 @@ class CompletionResult:
     finish_reason: str | None = None  # "stop" | "length" | "tool_calls" ... - "length" = cut off at max_tokens
 
 
+def _reply_problem(data) -> str | None:
+    """Why a 200 reply holds no answer, or None if it does. OpenRouter can
+    report a provider's failure in the body of a 200 reply, either for the
+    whole reply or inside its one choice. That is a failed call, not an
+    answer, and it must never stop a paid run halfway."""
+    if not isinstance(data, dict):
+        return "unusable reply: not a JSON object"
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    error = data.get("error") or choice.get("error")
+    if error:
+        return f"provider error in a 200 reply: {str(error)[:300]}"
+    if not isinstance(choice.get("message"), dict):
+        return "unusable reply: it holds no answer"
+    return None
+
+
 class OpenRouterClient:
     BASE_URL = "https://openrouter.ai/api/v1/chat/completions"
 
@@ -48,7 +65,9 @@ class OpenRouterClient:
 
     def _post(self, body: dict, timeout: float) -> tuple[dict | None, CompletionResult | None]:
         """Returns (response_json, None) on success or (None, error_result)
-        on failure, so callers don't duplicate the try/except."""
+        on failure, so callers don't duplicate the try/except. A failed
+        reply that still says what it used keeps its token counts, so that
+        the runner can count its cost."""
         started = time.monotonic()
         try:
             resp = httpx.post(
@@ -58,13 +77,23 @@ class OpenRouterClient:
                 timeout=timeout,
             )
             resp.raise_for_status()
-            return resp.json(), None
+            data = resp.json()
         except httpx.HTTPStatusError as e:
             latency_ms = int((time.monotonic() - started) * 1000)
             return None, CompletionResult(text="", prompt_tokens=None, completion_tokens=None, latency_ms=latency_ms, error=f"http {e.response.status_code}: {e.response.text[:300]}")
-        except httpx.HTTPError as e:
+        except (httpx.HTTPError, ValueError) as e:  # ValueError: the body isn't JSON
             latency_ms = int((time.monotonic() - started) * 1000)
-            return None, CompletionResult(text="", prompt_tokens=None, completion_tokens=None, latency_ms=latency_ms, error=str(e))
+            return None, CompletionResult(text="", prompt_tokens=None, completion_tokens=None, latency_ms=latency_ms, error=str(e) or type(e).__name__)
+
+        problem = _reply_problem(data)
+        if problem is None:
+            return data, None
+        usage = data.get("usage") if isinstance(data, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
+        return None, CompletionResult(
+            text="", prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+            latency_ms=int((time.monotonic() - started) * 1000), error=problem,
+        )
 
     def complete(self, system: str, user: str, max_tokens: int = 1024, timeout: float = 60.0) -> CompletionResult:
         started = time.monotonic()
