@@ -35,6 +35,24 @@ def test_fetch_failure_is_isolated_and_reported(monkeypatch):
     assert "network is down" in result.error
 
 
+def test_fetch_with_no_rows_is_a_failed_run_not_a_quiet_success(monkeypatch):
+    # A page that still loads but no longer parses gives [] rather than an
+    # exception; every connector that returns a list gets this check.
+    def _ingest_must_not_run(db, items, evidence):
+        raise AssertionError("ingest called for an empty fetch")
+
+    monkeypatch.setitem(
+        registry.CONNECTORS, "empty",
+        {"fetch": lambda: ([], "<html>new layout</html>", "deadbeef"), "url": "https://example.invalid/pricing",
+         "host_provider_name": "Empty", "evidence_type": EvidenceType.OFFICIAL_DOC.value, "method": "test",
+         "ingest": _ingest_must_not_run},
+    )
+    result = run_connector("empty")
+    assert result.ok is False
+    assert "no rows" in result.error
+    assert "https://example.invalid/pricing" in result.error
+
+
 def test_one_broken_connector_does_not_block_the_others(monkeypatch, db_session):
     def _good():
         from app.connectors.base import RawOffering
