@@ -179,6 +179,44 @@ def test_estimate_call_cost_still_computes_for_a_known_price(db_session):
     assert _estimate_call_cost(offering, db_session, 1_000_000, 1_000_000) == pytest.approx(3.0)
 
 
+class _DiesOnCall(FixtureModelClient):
+    """Answers normally, then raises - a crash halfway through a paid run."""
+
+    def __init__(self, call: int):
+        super().__init__()
+        self.dies_on = call
+
+    def complete(self, system: str, user: str, max_tokens: int = 1024) -> CompletionResult:
+        if self.calls + 1 == self.dies_on:
+            raise RuntimeError("the worker died")
+        return super().complete(system, user, max_tokens)
+
+
+def test_money_spent_before_a_crash_stays_on_record(db_session):
+    offering = _make_offering(db_session)
+    with pytest.raises(RuntimeError, match="the worker died"):
+        runner_module.run_evaluation(db_session, offering, "structured-extraction", 1, _DiesOnCall(3))
+    db_session.rollback()  # all that a dead process, or the job worker's error handler, leaves behind
+
+    run = db_session.execute(select(EvalRun)).scalar_one()
+    results = db_session.execute(select(EvalResult)).scalars().all()
+    assert len(results) == 2 and run.finished_at is None
+    assert run.spent_usd == pytest.approx(sum(r.cost_usd for r in results)) and run.spent_usd > 0
+    assert runner_module.get_weekly_spent(db_session) == pytest.approx(run.spent_usd)  # so the weekly cap sees it
+    assert db_session.execute(select(Measurement)).scalars().all() == []  # and no partial score is published
+
+
+def test_a_failed_call_that_reports_its_tokens_is_counted_as_spending(db_session):
+    class BilledFailure:
+        def complete(self, system, user, max_tokens=1024):
+            return CompletionResult(text="", prompt_tokens=1000, completion_tokens=500, latency_ms=5, error="provider error in a 200 reply")
+
+    offering = _make_offering(db_session)
+    report = runner_module.run_evaluation(db_session, offering, "structured-extraction", 1, BilledFailure())
+    assert report.measurement_id is None  # still a failure, never a zero score
+    assert report.spent_usd == pytest.approx(len(structured_extraction_v1.TASKS) * 0.002)  # 1000 x $1 + 500 x $2 per 1M
+
+
 def test_a_model_cannot_judge_itself(db_session):
     """A real pre-existing gap: run_evaluation only checked that SOME
     judge was supplied, never that it differed from the candidate."""

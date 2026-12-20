@@ -36,6 +36,7 @@ from app.models.eval_job import (
     ACTIVE_STATUSES, JOB_CANCELLED, JOB_DONE, JOB_FAILED, JOB_INTERRUPTED, JOB_QUEUED, JOB_RUNNING,
     EvalJob, EvalSchedule,
 )
+from app.models.evaluation import EvalRun
 from app.models.measurement import Measurement
 from app.services.cost import _is_known_price, get_current_prices
 
@@ -345,6 +346,22 @@ def enqueue_due_schedule(db: Session, now: dt.datetime | None = None) -> EvalJob
     return job
 
 
+def _spent_by(db: Session, job: EvalJob) -> float:
+    """What a job that ended without a summary had spent. A run doesn't
+    name its job, so this adds up the runs of the job's own profiles since
+    it started. Only one job runs at a time, so it can only be too high,
+    if someone ran the same profiles from the command line meanwhile."""
+    if job.started_at is None:
+        return 0.0
+    spent = db.execute(
+        select(EvalRun.spent_usd).where(
+            EvalRun.started_at >= job.started_at, EvalRun.task_profile_key.in_(job.params["profiles"]),
+            EvalRun.task_profile_version == job.params["version"],
+        )
+    ).scalars()
+    return round(sum(s or 0.0 for s in spent), 6)
+
+
 def mark_interrupted(db: Session) -> int:
     """Jobs left 'running' when the worker restarted. Completed
     offering/profile runs inside them are already committed; re-running
@@ -352,6 +369,7 @@ def mark_interrupted(db: Session) -> int:
     rows = db.execute(select(EvalJob).where(EvalJob.status == JOB_RUNNING)).scalars().all()
     for job in rows:
         job.status = JOB_INTERRUPTED
+        job.spent_usd = _spent_by(db, job)
         job.finished_at = dt.datetime.now(dt.timezone.utc)
         job.error = "the worker restarted while this job was running (e.g. a redeploy)"
     db.commit()
@@ -442,7 +460,8 @@ def poll_once(
         except Exception as e:  # recorded on the job, never swallowed silently
             logger.exception("eval job %s failed", job_id)
             db.rollback()
-            _finish(session_factory, job_id, status=JOB_FAILED, error=f"{type(e).__name__}: {e}", attempts_done=progress.attempts)
+            _finish(session_factory, job_id, status=JOB_FAILED, error=f"{type(e).__name__}: {e}", attempts_done=progress.attempts,
+                    spent_usd=_spent_by(db, db.get(EvalJob, job_id)))
             return job_id
         _finish(
             session_factory, job_id, status=JOB_CANCELLED if summary.get("cancelled") else JOB_DONE,

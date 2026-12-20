@@ -757,6 +757,9 @@ returns 404.
     publishing no partial score;
   - a job a redeploy interrupted is marked `interrupted` and can be
     re-run, which skips targets that already have a fresh S3 score;
+  - spending is saved after every call, so a job that crashes or is
+    interrupted still counts against the weekly cap and shows what it
+    spent. Only the cost of the call in progress can be lost;
   - the schedule is off until an admin turns it on, and never stacks a
     run on top of an active job.
 - **Login:** one shared password, an HMAC-signed `HttpOnly`,

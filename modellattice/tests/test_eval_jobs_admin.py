@@ -114,6 +114,34 @@ def test_cancel_stops_between_attempts_and_publishes_no_partial_score(db_session
     assert len(db_session.execute(select(EvalRun)).scalars().all()) == 1  # but the run itself is on record
 
 
+def test_a_job_that_crashes_still_shows_what_it_spent(db_session, setup):
+    def die(call_no):
+        if call_no == 3:
+            raise RuntimeError("boom")
+
+    job = jobs.enqueue_job(db_session, PARAMS)
+    jobs.poll_once(session_factory=_factory(db_session), client_factory=lambda o: _Client(on_call=die), credit_fn=lambda: None)
+    db_session.expire_all()
+    job = db_session.get(EvalJob, job.id)
+    assert job.status == "failed" and "boom" in job.error
+    assert job.spent_usd == pytest.approx(2 * (100 * 1.0 + 20 * 2.0) / 1e6)  # the two calls that finished
+
+
+def test_an_interrupted_job_shows_only_its_own_spending(db_session, setup):
+    started = NOW - dt.timedelta(hours=1)
+    job = EvalJob(trigger="manual", params=jobs.normalize_params(PARAMS), status="running", started_at=started)
+    db_session.add(job)
+    for minutes, profile, version, spent in (
+        (5, "structured-extraction", 2, 0.25), (10, "structured-extraction", 2, None),  # its own; the second was cut off early
+        (-5, "structured-extraction", 2, 1.0), (5, "code-edit", 2, 1.0), (5, "structured-extraction", 1, 1.0),  # not its own
+    ):
+        db_session.add(EvalRun(task_profile_key=profile, task_profile_version=version, offering_id=setup.id,
+                               started_at=started + dt.timedelta(minutes=minutes), spent_usd=spent))
+    db_session.commit()
+    jobs.mark_interrupted(db_session)
+    assert job.status == "interrupted" and job.spent_usd == pytest.approx(0.25)
+
+
 def test_only_one_job_runs_at_a_time(db_session, setup):
     running = EvalJob(trigger="manual", params=jobs.normalize_params(PARAMS), status="running")
     db_session.add(running)
