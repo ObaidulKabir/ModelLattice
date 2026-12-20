@@ -8,37 +8,50 @@ so behavior never drifts between the two surfaces. Run with:
 and point an MCP-capable client (Claude Desktop, an agent framework) at it
 over stdio.
 """
+import dataclasses
 import datetime as dt
 import uuid
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import ValidationError
 
-from app.connection_registry import connection_info_for
+from app.connection_registry import connection_for
 from app.db import SessionLocal
 from app.models.decision import RecommendationLog
 from app.models.feedback import FeedbackEvent
-from app.schemas.recommend import Constraints
+from app.schemas.recommend import Feature, InputModality, OutputModality, PolicyName, RecommendRequest, Workload
 from app.services.cost import estimate_cost_per_1k_tasks
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation, evaluate_offerings
 from app.task_profiles import UnknownTaskProfile, validate_task_profile
 
 
-def _connection_dict(provider_name: str, provider_model_name: str) -> dict | None:
-    """What a caller needs to call this offering's provider DIRECTLY,
-    with the caller's OWN API key - ModelLattice never makes this call
-    itself (see app/connection_registry.py). None when the provider has
-    no connection info on file."""
-    info = connection_info_for(provider_name)
-    if info is None:
-        return None
-    return {
-        "api_base_url": info.api_base_url, "model_id": provider_model_name,
-        "auth_scheme": info.auth_scheme, "docs_url": info.docs_url,
-    }
+class StrictFastMCP(FastMCP):
+    """FastMCP silently drops arguments a tool doesn't have. Here that would
+    drop an agent's limit (e.g. a misspelt `min_context_tokens`) and answer
+    as if it had been applied, so unknown arguments are refused by name."""
+
+    async def call_tool(self, name, arguments):
+        tool = next((t for t in await self.list_tools() if t.name == name), None)
+        if tool is not None:
+            valid = tool.inputSchema.get("properties", {})
+            unknown = sorted(set(arguments or {}) - set(valid))
+            if unknown:
+                raise ToolError(f"unknown argument(s) for {name}: {', '.join(unknown)}; valid: {', '.join(valid)}")
+        return await super().call_tool(name, arguments)
 
 
-mcp = FastMCP("modellattice")
+def _plain(value):
+    """UUIDs and datetimes as strings, for a tool's JSON answer."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, dt.datetime):
+        return value.isoformat()
+    return str(value) if isinstance(value, uuid.UUID) else value
+
+
+mcp = StrictFastMCP("modellattice")
 
 
 @mcp.tool()
@@ -47,8 +60,8 @@ def find_models(provider: str | None = None, requires_tool_calling: bool = False
     provider name or a requirement for tool/function calling support.
     Each result carries `connection`: what a caller needs to call that
     offering's provider DIRECTLY with its OWN API key - null when the
-    provider has no connection info on file (see
-    app/connection_registry.py)."""
+    provider has no connection info on file, or the listing accepts only
+    batch jobs (see app/connection_registry.py)."""
     db = SessionLocal()
     try:
         from sqlalchemy import select
@@ -70,7 +83,7 @@ def find_models(provider: str | None = None, requires_tool_calling: bool = False
                     "model_name": o.model.canonical_name,
                     "lifecycle": o.lifecycle,
                     "api_features": o.api_features,
-                    "connection": _connection_dict(o.provider.name, o.provider_model_name),
+                    "connection": connection_for(o.provider.name, o.provider_model_name),
                 }
             )
         return out
@@ -86,8 +99,10 @@ def get_connection_info(offering_id: str) -> dict:
     ModelLattice never makes this call itself and never holds or asks
     for the caller's key - connection info only (see
     app/connection_registry.py). Returns `connection: null` when the
-    offering's provider has no connection info on file, never a guessed
-    URL."""
+    offering's provider has no connection info on file or the listing
+    accepts only batch jobs, never a guessed URL. The address makes no
+    promise about where data is processed: for that, call recommend_model
+    with `data_residency`, which returns regional addresses."""
     db = SessionLocal()
     try:
         from sqlalchemy import select
@@ -103,7 +118,7 @@ def get_connection_info(offering_id: str) -> dict:
         return {
             "offering_id": offering_id,
             "provider_name": offering.provider.name,
-            "connection": _connection_dict(offering.provider.name, offering.provider_model_name),
+            "connection": connection_for(offering.provider.name, offering.provider_model_name),
         }
     finally:
         db.close()
@@ -112,19 +127,32 @@ def get_connection_info(offering_id: str) -> dict:
 @mcp.tool()
 def recommend_model(
     task_profile: str,
-    policy: str = "balanced",
+    policy: PolicyName = "balanced",
     max_cost_per_1k_tasks_usd: float | None = None,
     max_p95_latency_ms: int | None = None,
     data_residency: list[str] | None = None,
     no_training_on_inputs: bool = False,
-    requires: list[str] | None = None,
+    requires: list[Feature] | None = None,
     current_offering_id: str | None = None,
     dimensions: list[dict] | None = None,
     mode: str = "relative",
     include_free_variants: bool = False,
+    min_context_tokens: int | None = None,
+    input_modalities: list[InputModality] | None = None,
+    output_modalities: list[OutputModality] | None = None,
+    excluded_providers: list[str] | None = None,
+    avg_input_tokens: int | None = None,
+    avg_output_tokens: int | None = None,
 ) -> dict:
     """Get a ranked, explainable model recommendation for a task, under
-    the given constraints. `task_profile` must be one of the measured
+    the given constraints. State every hard limit you have: an argument or
+    value this tool doesn't know is an error, never ignored. A limit with
+    no evidence to check it against is listed in that recommendation's
+    `unverified_constraints`; treat it as unknown, not as met.
+    `input_modalities` are the types you will send ('file' for documents
+    such as PDF). Pass `avg_input_tokens`/`avg_output_tokens` for your
+    typical task, or costs assume 500/300 (see `cost_assumptions`).
+    `task_profile` must be one of the measured
     profiles (structured-extraction@1, code-edit@1, tool-use-agent@1,
     rag-qa@1, summarization@1, translation-en-bn@1 for English to Bangla,
     or the same at @2); any other returns an error rather than a
@@ -136,50 +164,58 @@ def recommend_model(
     `include_free_variants` is true. Mirrors POST /v1/recommend, including
     policy="capability_weighted": pass `dimensions` as
     `[{"attribute_key": "intelligence_index", "weight": 2.0}, ...]`
-    (a rankable UMIM dimension, or "cost_per_1k_tasks_usd"/
-    "quality_score") and `mode` as "relative" (normalized within the
+    (a rankable UMIM dimension such as "task_quality_score", or
+    "cost_per_1k_tasks_usd") and `mode` as "relative" (normalized within the
     candidates) or "absolute" (percentile vs the whole catalog, only
     meaningful with `dimensions`). Each recommendation also carries
     `connection`: what a caller needs to call that offering's provider
     DIRECTLY with its OWN API key - ModelLattice never makes the call
-    itself (see app/connection_registry.py)."""
+    itself (see app/connection_registry.py). With `data_residency` it is
+    the provider's regional address instead."""
     try:
         validate_task_profile(task_profile, allow_none=False)
+        workload = None
+        if avg_input_tokens is not None or avg_output_tokens is not None:
+            sizes = {"avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens}
+            workload = {k: v for k, v in sizes.items() if v is not None}
+        # The REST request model, so that both surfaces refuse the same things.
+        req = RecommendRequest(
+            task_profile=task_profile, policy=policy, mode=mode, dimensions=dimensions or [], workload=workload,
+            include_free_variants=include_free_variants, current_offering=current_offering_id,
+            constraints={
+                "max_cost_per_1k_tasks_usd": max_cost_per_1k_tasks_usd, "max_p95_latency_ms": max_p95_latency_ms,
+                "min_context_tokens": min_context_tokens, "input_modalities": input_modalities or [],
+                "output_modalities": output_modalities or [], "data_residency": data_residency,
+                "no_training_on_inputs": no_training_on_inputs or None, "requires": requires or [],
+                "excluded_providers": excluded_providers or [],
+            },
+        )
     except UnknownTaskProfile as e:
         return {"error": str(e)}
+    except ValidationError as e:
+        return {"error": "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors())}
     db = SessionLocal()
     try:
-        constraints = Constraints(
-            max_cost_per_1k_tasks_usd=max_cost_per_1k_tasks_usd,
-            max_p95_latency_ms=max_p95_latency_ms,
-            data_residency=data_residency,
-            no_training_on_inputs=no_training_on_inputs or None,
-            requires=requires or [],
-        )
-        exclude = {uuid.UUID(current_offering_id)} if current_offering_id else set()
+        exclude = {req.current_offering} if req.current_offering else set()
 
         weights = None
-        if policy == "capability_weighted":
-            if not dimensions:
+        if req.policy == "capability_weighted":
+            if not req.dimensions:
                 return {"error": "policy 'capability_weighted' requires at least one entry in `dimensions`"}
             try:
-                validate_mode(mode)
-                for d in dimensions:
-                    resolve_dimension(d["attribute_key"])
+                for d in req.dimensions:
+                    resolve_dimension(d.attribute_key)
             except RankingError as e:
                 return {"error": str(e)}
-            weights = [DimensionWeight(d["attribute_key"], d.get("weight", 1.0)) for d in dimensions]
+            weights = [DimensionWeight(d.attribute_key, d.weight) for d in req.dimensions]
 
         result = build_recommendation(
-            db, task_profile, policy, constraints, exclude, dimensions=weights, mode=mode,
-            include_free_variants=include_free_variants,
+            db, req.task_profile, req.policy, req.constraints, exclude, dimensions=weights, mode=req.mode,
+            include_free_variants=req.include_free_variants, workload=req.workload,
         )
 
         log = RecommendationLog(
-            request={
-                "task_profile": task_profile, "policy": policy,
-                "constraints": constraints.model_dump(mode="json"), "channel": "mcp",
-            },
+            request={**req.model_dump(mode="json"), "channel": "mcp"},
             candidates=[{"offering_id": str(c.offering.id)} for c in result.candidates],
             excluded=[{"offering_id": str(e.offering.id), "reason": e.reason} for e in result.excluded],
             ranking=[str(c.offering.id) for c in result.candidates],
@@ -191,6 +227,7 @@ def recommend_model(
 
         return {
             "recommendation_id": str(log.id),
+            "cost_assumptions": (req.workload or Workload()).model_dump(),
             "recommendations": [
                 {
                     "rank": i,
@@ -204,16 +241,15 @@ def recommend_model(
                     "sample_size": c.quality_sample_size,
                     "maturity": c.quality_maturity,
                     "quality_status": "evaluated" if c.quality_score is not None else "not_evaluated",
+                    "same_model_evaluation": _plain(c.same_model.as_dict()) if c.same_model else None,
                     "eval_age_days": c.eval_age_days,
                     "eval_stale": c.eval_stale,
                     "is_free_variant": c.is_free_variant,
                     "why": c.why,
+                    "unverified_constraints": c.unverified,
                     "evidence": c.evidence,
-                    "connection": _connection_dict(c.provider_name, c.offering.provider_model_name),
-                    "capability_scores": [
-                        {"attribute_key": s.attribute_key, "raw_value": s.raw_value, "normalized_score": s.normalized_score}
-                        for s in c.capability_scores
-                    ],
+                    "connection": c.connection,
+                    "capability_scores": [_plain(dataclasses.asdict(s)) for s in c.capability_scores],
                     "coverage": c.coverage,
                 }
                 for i, c in enumerate(result.candidates, start=1)
@@ -270,8 +306,9 @@ def compare_models(
                 "eval_age_days": c.eval_age_days,
                 "eval_stale": c.eval_stale,
                 "is_free_variant": c.is_free_variant,
+                "same_model_evaluation": _plain(c.same_model.as_dict()) if c.same_model else None,
                 "evidence": c.evidence,
-                "connection": _connection_dict(c.provider_name, c.offering.provider_model_name),
+                "connection": c.connection,
             }
             for c in candidates
         }
@@ -298,10 +335,7 @@ def compare_models(
                 {
                     **rows[oid], "rank": position, "mode": mode, "composite_score": r.composite_score,
                     "coverage": r.coverage,
-                    "capability_scores": [
-                        {"attribute_key": s.attribute_key, "raw_value": s.raw_value, "normalized_score": s.normalized_score}
-                        for s in r.dimension_scores
-                    ],
+                    "capability_scores": [_plain(dataclasses.asdict(s)) for s in r.dimension_scores],
                 }
             )
         return out

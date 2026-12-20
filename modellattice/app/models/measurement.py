@@ -76,6 +76,10 @@ class Measurement(Base):
     maturity: Mapped[str | None] = mapped_column(String(4))  # MaturityLevel S0-S5
 
     observed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # observed_at is when the value took THIS form; last_verified_at is the
+    # latest time its source repeated it (an unchanged value writes no new
+    # row). NULL on rows older than this column -> fall back to observed_at.
+    last_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     valid_from: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     valid_to: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     ingested_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

@@ -4,12 +4,12 @@ Every call is written to recommendation_log before the response is
 returned, so recommendations are auditable regardless of whether the
 client later reports an outcome (v0.2 Section 10, neutrality safeguard).
 """
+import dataclasses
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.connection_registry import connection_info_for
 from app.db import get_db
 from app.models.decision import RecommendationLog
 from app.schemas.recommend import (
@@ -23,6 +23,7 @@ from app.schemas.recommend import (
     Recommendation,
     RecommendRequest,
     RecommendResponse,
+    Workload,
 )
 from app.services.ranking import DimensionWeight, RankingError, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation
@@ -60,18 +61,11 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
         dimensions=dimensions,
         mode=req.mode,
         include_free_variants=req.include_free_variants,
+        workload=req.workload,
     )
 
     recs = []
     for i, c in enumerate(result.candidates, start=1):
-        info = connection_info_for(c.provider_name)
-        connection = (
-            ConnectionOut(
-                api_base_url=info.api_base_url, model_id=c.offering.provider_model_name,
-                auth_scheme=info.auth_scheme, docs_url=info.docs_url,
-            )
-            if info else None
-        )
         recs.append(
             Recommendation(
                 rank=i,
@@ -86,19 +80,18 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                     maturity=c.quality_maturity,
                     sample_size=c.quality_sample_size,
                     status="evaluated" if c.quality_score is not None else "not_evaluated",
+                    same_model_evaluation=c.same_model.as_dict() if c.same_model else None,
                 ),
                 why=c.why,
+                unverified_constraints=c.unverified,
                 evidence=c.evidence,
                 freshness=Freshness(
                     pricing_age_hours=c.pricing_age_hours, eval_age_days=c.eval_age_days, eval_stale=c.eval_stale,
                 ),
                 is_free_variant=c.is_free_variant,
-                capability_scores=[
-                    DimensionScoreOut(attribute_key=s.attribute_key, raw_value=s.raw_value, normalized_score=s.normalized_score)
-                    for s in c.capability_scores
-                ],
+                capability_scores=[DimensionScoreOut(**dataclasses.asdict(s)) for s in c.capability_scores],
                 coverage=c.coverage,
-                connection=connection,
+                connection=ConnectionOut(**c.connection) if c.connection else None,
             )
         )
 
@@ -125,6 +118,7 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
         recommendation_id=log.id,
         task_profile=req.task_profile,
         policy=req.policy,
+        cost_assumptions=req.workload or Workload(),
         recommendations=recs,
         excluded=excluded_out,
         fallback_chain=result.fallback_chain,

@@ -75,6 +75,9 @@ def test_residency_grouping_is_coarse_and_honest():
     assert _residency_for("me-west1") is None
     assert _residency_for("global") is None
     assert _residency_for("northamerica-northeast1") is None
+    # europe-* by name, but London and Zurich are not in the EU.
+    assert _residency_for("europe-west2") is None
+    assert _residency_for("europe-west6") is None
 
 
 def test_fetch_parses_real_table_shape(monkeypatch):

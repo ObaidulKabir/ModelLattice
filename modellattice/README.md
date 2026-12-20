@@ -366,7 +366,16 @@ offerings/prices/measurements write nothing new, changed prices close the
 old `price_point` row and open a new one (full history preserved), and any
 offering that disappears from the listing is marked `deprecated` (not
 deleted) - reappearing later reactivates it. See `tests/test_connectors.py`
-for the behavior this guarantees.
+for the behavior this guarantees. For measurements, a run also:
+
+- sets `last_verified_at` on a value it found unchanged, so "still true
+  today" and "last checked in March" look different;
+- withdraws a benchmark score its source has stopped publishing: a new row
+  with status `unknown`, the old value kept as history (OpenRouter dropped
+  `coding_index` and `agentic_index` for every model);
+- writes status `conflicting`, naming the other source and its value, when
+  two sources disagree. Readers treat that as unknown until they agree. A
+  source that hasn't repeated its value for 7 days no longer counts.
 
 ### Running fully in Docker
 
@@ -813,7 +822,22 @@ OpenRouter/Portkey/Helicone), and this project has no tenant/billing
 infrastructure to support it safely. `connection` is `null` for any
 offering whose provider has no entry in the small, hand-maintained
 `CONNECTION_INFO` map (currently OpenRouter, OpenAI, Anthropic, Google)
-- never a guessed URL. The same facts are also written into
+- never a guessed URL - and for `:batch` listings, which accept batch
+jobs only and answer ordinary chat requests with a 404 (they are also
+never recommended).
+
+When a request sets `constraints.data_residency`, `connection` is the
+provider's **regional** address, or `null` if none is on file. For Google
+that is Vertex AI, the service the region evidence is about, with one URL
+per matching region in `region_base_urls` (put your own Google Cloud
+project in place of `YOUR_PROJECT_ID`). The general Gemini API address has
+no region in it. Two limits, both stated in `why`: a region listing shows
+where a model can run, not a contractual guarantee, and the price on file
+is the Gemini API's. The no-training statement on file is also the Gemini
+API's, so asking for `no_training_on_inputs` and `data_residency` together
+excludes Google.
+
+The same facts are also written into
 `Provider.urls` (a column that already existed and was unused
 everywhere else in this codebase) by `seed_provider_urls()`, called
 every connector run alongside the existing `ensure_attribute_definitions()`
@@ -967,6 +991,10 @@ of any deployment information on file. Re-running is idempotent (no
 duplicate rows; `source_evidence_id` moves to the latest confirming
 run).
 
+London (`europe-west2`) and Zurich (`europe-west6`) are named `europe-*`
+but are not in the EU, so they get a region and no residency bucket. Rows
+written before this rule are corrected by the next run of the connector.
+
 Run the MCP server (stdio) instead of/alongside the REST API:
 
 ```bash
@@ -1000,6 +1028,30 @@ This is the exact example from the concept document (Section 8.2). Against
 the seed data it excludes the three ineligible offerings with specific
 reasons (cost, residency, missing feature) and returns the one eligible
 offering, ranked, with cost, quality and evidence links.
+
+### What a recommendation promises
+
+Limits you can set in `constraints`: `max_cost_per_1k_tasks_usd`,
+`max_p95_latency_ms`, `min_context_tokens`, `input_modalities` (`text`,
+`image`, `audio`, `video`, or `file` for documents such as PDF),
+`output_modalities`, `data_residency`, `no_training_on_inputs`, `requires`
+(`tool_calling`, `json_schema_output`) and `excluded_providers`.
+
+- **Nothing is ignored.** An unknown field, feature, modality or policy is
+  a 422 that names it. The MCP tools refuse unknown arguments the same way.
+- **A known failure excludes**, with the reason under `excluded`.
+- **A limit that couldn't be checked is named**, in that recommendation's
+  `unverified_constraints` and first in `why`. Such candidates rank below
+  those whose limits were all checked. Residency, no-training and
+  `requires` are stricter: without confirmation the offering is excluded.
+- **Costs use your task size.** Pass `"workload": {"avg_input_tokens":
+  100000, "avg_output_tokens": 500}`; the default is 500/300. The response
+  repeats what was used in `cost_assumptions`. An offering whose context
+  window can't hold the stated task is excluded.
+- **An evaluation of the same model on another host** is shown in
+  `quality.same_model_evaluation`. It is never ranked on, because hosts can
+  serve a model differently.
+- **Each capability score carries `status` and `last_verified_at`.**
 
 Other endpoints: `GET /v1/models`, `GET /v1/offerings`, `GET /v1/compare`,
 `GET /v1/alternatives/{offering_id}`, `POST /v1/estimate-cost`,

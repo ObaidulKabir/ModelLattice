@@ -30,7 +30,8 @@ models", "Third-party models", ...) and is skipped.
 **`data_residency` is a coarse, honest grouping, not a legal
 guarantee.** Only region-code prefixes this connector explicitly
 recognizes get a bucket (`us-* -> "US"`, `europe-*/"eu" -> "EU"`,
-`asia-*`/`australia-* -> "APAC"`); anything else (Middle East, Canada,
+`asia-*`/`australia-* -> "APAC"`), except London and Zurich, which are in
+`europe-*` but not in the EU; anything else (Middle East, Canada,
 Brazil, "global", "multi-region" pseudo-regions) still gets its real
 `region` code recorded - that part of the evidence is just as real -
 but no `data_residency` bucket, rather than guessing one. This is
@@ -67,9 +68,14 @@ _RESIDENCY_PREFIXES: dict[str, str] = {
     "asia": "APAC",
     "australia": "APAC",
 }
+# Named europe-* but outside the EU: London and Zurich. Google's own EU
+# boundary excludes both countries too.
+_EUROPE_OUTSIDE_EU = {"europe-west2", "europe-west6"}
 
 
 def _residency_for(region_code: str) -> str | None:
+    if region_code in _EUROPE_OUTSIDE_EU:
+        return None
     prefix = region_code.split("-")[0]
     return _RESIDENCY_PREFIXES.get(prefix)
 

@@ -15,7 +15,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.connection_registry import connection_info_for
+from app.connection_registry import connection_for
 from app.db import get_db
 from app.models.catalog import Model, Offering, Provider
 from app.models.evaluation import EvalResult, EvalRun
@@ -28,6 +28,7 @@ from app.services.alternatives import find_alternatives
 from app.services.cost import get_current_prices, pricing_freshness
 from app.attribute_registry import RANKABLE_DIMENSIONS
 from app.services.ranking import COST_DIMENSION, COST_KEY, MODES, DimensionWeight, rank_offerings, rank_sort_key
+from app.services.variants import is_batch_variant
 from app.version import get_build_version
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -197,14 +198,14 @@ def offering_detail(request: Request, offering_id: uuid.UUID, db: Session = Depe
     except Exception:
         regression = None
 
-    connection = connection_info_for(offering.provider.name)
+    connection = connection_for(offering.provider.name, offering.provider_model_name)
 
     return templates.TemplateResponse(
         request, "offering_detail.html",
         {
             "offering": offering, "siblings": sibling_offerings, "prices": prices, "measurements": measurements,
             "alternatives": alternatives, "eval_results": eval_results, "regression": regression,
-            "connection": connection,
+            "connection": connection, "batch_only": is_batch_variant(offering),
         },
     )
 

@@ -25,6 +25,8 @@
   <div>Auth</div><div>{{ connection.auth_scheme }}</div>
   <div>Docs</div><div><a href="{{ connection.docs_url }}">{{ connection.docs_url }}</a></div>
 </div>
+{% elif batch_only %}
+<p class="muted">A batch-only listing: it accepts batch jobs, not ordinary chat requests, so there is no address to call it like a chat model.</p>
 {% else %}
 <p class="muted">No connection info on file for {{ offering.provider.name }} yet.</p>
 {% endif %}
@@ -58,23 +60,24 @@
 
 <h2>Measurements (UMIM)</h2>
 <table>
-  <tr><th>Attribute</th><th>Status</th><th>Value</th><th>Task profile</th><th>Maturity</th><th>Confidence</th><th>Observed</th></tr>
+  <tr><th>Attribute</th><th>Status</th><th>Value</th><th>Task profile</th><th>Maturity</th><th>Confidence</th><th>Observed</th><th>Last verified</th></tr>
   {% for m in measurements %}
   <tr>
     <td>{{ m.attribute_key }}</td>
     <td>
       {% if m.status == "supported" %}<span class="pill ok">supported</span>
       {% elif m.status == "unsupported" %}<span class="pill warn">unsupported</span>
-      {% else %}<span class="pill off">{{ m.status }}</span>{% endif %}
+      {% else %}<span class="pill off"{% if m.missing_reason %} title="{{ m.missing_reason }}"{% endif %}>{{ m.status }}</span>{% endif %}
     </td>
     <td class="mono">{{ m.value.raw if m.value else "—" }}{% if m.value and m.value.ci %} [{{ "%.2f"|format(m.value.ci[0]) }}, {{ "%.2f"|format(m.value.ci[1]) }}]{% endif %}</td>
     <td>{{ m.context.get("task_profile", "—") if m.context else "—" }}</td>
     <td>{{ m.maturity or "—" }}</td>
     <td>{{ "%.2f"|format(m.confidence) if m.confidence is not none else "—" }}</td>
     <td>{{ m.observed_at.strftime("%Y-%m-%d %H:%M") if m.observed_at else "—" }}</td>
+    <td>{{ (m.last_verified_at or m.observed_at).strftime("%Y-%m-%d %H:%M") if m.last_verified_at or m.observed_at else "—" }}</td>
   </tr>
   {% endfor %}
-  {% if not measurements %}<tr><td colspan="7" class="muted">No measurements on file.</td></tr>{% endif %}
+  {% if not measurements %}<tr><td colspan="8" class="muted">No measurements on file.</td></tr>{% endif %}
 </table>
 
 <h2>Relationships (UMRG)</h2>

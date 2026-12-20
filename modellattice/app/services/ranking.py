@@ -42,6 +42,8 @@ COST_KEY = "cost_per_1k_tasks_usd"
 COST_DIMENSION = RankableDimension(COST_KEY, SubjectType.OFFERING.value, False, "Cost per 1k tasks", "USD")
 
 MODES = ("relative", "absolute")
+TaskTokens = tuple[int, int]  # average (input, output) tokens per task
+DEFAULT_TOKENS: TaskTokens = (DEFAULT_AVG_INPUT_TOKENS, DEFAULT_AVG_OUTPUT_TOKENS)
 _INELIGIBLE = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
 _CHUNK = 500
 _EPOCH = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
@@ -62,6 +64,8 @@ class DimensionScore:
     attribute_key: str
     raw_value: float | None
     normalized_score: float | None  # None = unknown; never counted as 0
+    status: str = MeasurementStatus.UNKNOWN.value  # supported | unknown | conflicting
+    last_verified_at: dt.datetime | None = None  # None for cost: its age is reported as pricing_age_hours
 
 
 @dataclasses.dataclass
@@ -113,7 +117,8 @@ def latest_measurement(
     return generic[0] if generic else None
 
 
-def _numeric(m: Measurement | None) -> float | None:
+def numeric_value(m: Measurement | None) -> float | None:
+    """The number, or None when there is no row or its evidence is withdrawn or conflicting."""
     if m is None or m.status != MeasurementStatus.SUPPORTED.value:
         return None
     raw = (m.value or {}).get("raw")
@@ -143,27 +148,33 @@ def _group_by_subject(
     return grouped
 
 
-def collect_dimension_values(
-    db: Session, offerings: list[Offering], key: str, task_profile: str | None = None
-) -> dict[uuid.UUID, float | None]:
-    """One numeric value (or None) per offering id for a dimension. Model-
+def _dimension_measurements(
+    db: Session, offerings: list[Offering], key: str, task_profile: str | None
+) -> dict[uuid.UUID, Measurement | None]:
+    """The current row per offering id for a measured dimension. Model-
     level dimensions (e.g. parameter_count) are looked up by the offering's
     model, so every offering of one model shares the value."""
     dim = resolve_dimension(key)
-    if key == COST_KEY:
-        return _cost_values(db, {o.id for o in offerings})  # one query, not one per offering
-
     by_model = dim.subject_type == SubjectType.MODEL.value
     subject_ids = {(o.model_id if by_model else o.id) for o in offerings}
     grouped = _group_by_subject(db, key, dim.subject_type, subject_ids)
-    out: dict[uuid.UUID, float | None] = {}
-    for o in offerings:
-        sid = o.model_id if by_model else o.id
-        out[o.id] = _numeric(latest_measurement(grouped.get(sid, []), key, task_profile))
-    return out
+    return {
+        o.id: latest_measurement(grouped.get(o.model_id if by_model else o.id, []), key, task_profile) for o in offerings
+    }
 
 
-def reference_population(db: Session, key: str, task_profile: str | None = None) -> list[float]:
+def collect_dimension_values(
+    db: Session, offerings: list[Offering], key: str, task_profile: str | None = None, tokens: TaskTokens = DEFAULT_TOKENS,
+) -> dict[uuid.UUID, float | None]:
+    """One numeric value (or None) per offering id for a dimension."""
+    if key == COST_KEY:
+        return _cost_values(db, {o.id for o in offerings}, tokens)  # one query, not one per offering
+    return {oid: numeric_value(m) for oid, m in _dimension_measurements(db, offerings, key, task_profile).items()}
+
+
+def reference_population(
+    db: Session, key: str, task_profile: str | None = None, tokens: TaskTokens = DEFAULT_TOKENS
+) -> list[float]:
     """Sorted catalog-wide values for a dimension, for absolute (percentile)
     scoring. One value per MODEL (offering-level dimensions are collapsed via
     the median across a model's offerings - OpenRouter lists free/batch/
@@ -174,25 +185,25 @@ def reference_population(db: Session, key: str, task_profile: str | None = None)
     active = [(oid, mid) for oid, mid, lifecycle in rows if lifecycle not in _INELIGIBLE]
 
     if key == COST_KEY:
-        return sorted(v for v in _cost_values(db, {oid for oid, _ in active}).values() if v is not None)
+        return sorted(v for v in _cost_values(db, {oid for oid, _ in active}, tokens).values() if v is not None)
 
     if dim.subject_type == SubjectType.MODEL.value:
         model_ids = {mid for _, mid in active}
         grouped = _group_by_subject(db, key, dim.subject_type, model_ids)
-        values = [_numeric(latest_measurement(ms, key, task_profile)) for ms in grouped.values()]
+        values = [numeric_value(latest_measurement(ms, key, task_profile)) for ms in grouped.values()]
         return sorted(v for v in values if v is not None)
 
     grouped = _group_by_subject(db, key, dim.subject_type, {oid for oid, _ in active})
     per_model: dict[uuid.UUID, list[float]] = {}
     model_of = dict(active)
     for oid, ms in grouped.items():
-        v = _numeric(latest_measurement(ms, key, task_profile))
+        v = numeric_value(latest_measurement(ms, key, task_profile))
         if v is not None and oid in model_of:
             per_model.setdefault(model_of[oid], []).append(v)
     return sorted(statistics.median_low(vs) for vs in per_model.values())
 
 
-def _cost_values(db: Session, offering_ids: set[uuid.UUID]) -> dict[uuid.UUID, float | None]:
+def _cost_values(db: Session, offering_ids: set[uuid.UUID], tokens: TaskTokens = DEFAULT_TOKENS) -> dict[uuid.UUID, float | None]:
     """Catalog-wide cost per 1k tasks from ONE query of current price rows,
     mirroring estimate_cost_per_1k_tasks (per_1m_tokens, PriceState.KNOWN
     only - a non-known price, e.g. OpenRouter's variable-price routers, has
@@ -210,7 +221,7 @@ def _cost_values(db: Session, offering_ids: set[uuid.UUID]) -> dict[uuid.UUID, f
         elif not _is_known_price(inp) or not _is_known_price(outp):
             out[oid] = None
         else:
-            per_task = (DEFAULT_AVG_INPUT_TOKENS / 1e6) * inp.amount + (DEFAULT_AVG_OUTPUT_TOKENS / 1e6) * outp.amount
+            per_task = (tokens[0] / 1e6) * inp.amount + (tokens[1] / 1e6) * outp.amount
             out[oid] = round(per_task * 1000, 4)
     return out
 
@@ -270,6 +281,7 @@ def rank_offerings(
     mode: str,
     task_profile: str | None = None,
     precomputed_values: dict[str, dict[uuid.UUID, float | None]] | None = None,
+    tokens: TaskTokens = DEFAULT_TOKENS,
 ) -> dict[uuid.UUID, RankedCandidate]:
     validate_mode(mode)
     if not weighted_dimensions:
@@ -282,17 +294,21 @@ def rank_offerings(
     precomputed_values = precomputed_values or {}
     per_dim_scores: dict[str, dict[uuid.UUID, float | None]] = {}
     per_dim_values: dict[str, dict[uuid.UUID, float | None]] = {}
+    per_dim_rows: dict[str, dict[uuid.UUID, Measurement | None]] = {}
     for dw in weighted_dimensions:
         key = dw.attribute_key
         dim = resolve_dimension(key)
         values = precomputed_values.get(key)
-        if values is None:
-            values = collect_dimension_values(db, offerings, key, task_profile)
+        if values is None and key == COST_KEY:
+            values = _cost_values(db, {o.id for o in offerings}, tokens)
+        elif values is None:
+            per_dim_rows[key] = _dimension_measurements(db, offerings, key, task_profile)
+            values = {oid: numeric_value(m) for oid, m in per_dim_rows[key].items()}
         per_dim_values[key] = values
         if mode == "relative":
             per_dim_scores[key] = relative_score(values, dim)
         else:
-            per_dim_scores[key] = absolute_score(values, dim, reference_population(db, key, task_profile))
+            per_dim_scores[key] = absolute_score(values, dim, reference_population(db, key, task_profile, tokens))
 
     total_weight = sum(dw.weight for dw in weighted_dimensions)
     result: dict[uuid.UUID, RankedCandidate] = {}
@@ -301,7 +317,13 @@ def rank_offerings(
         known_weight = weighted_sum = 0.0
         for dw in weighted_dimensions:
             norm = per_dim_scores[dw.attribute_key].get(o.id)
-            scores.append(DimensionScore(dw.attribute_key, per_dim_values[dw.attribute_key].get(o.id), norm))
+            value = per_dim_values[dw.attribute_key].get(o.id)
+            row = per_dim_rows.get(dw.attribute_key, {}).get(o.id)
+            scores.append(DimensionScore(
+                dw.attribute_key, value, norm,
+                status=row.status if row else (MeasurementStatus.UNKNOWN if value is None else MeasurementStatus.SUPPORTED).value,
+                last_verified_at=(row.last_verified_at or row.observed_at) if row else None,
+            ))
             if norm is not None:
                 known_weight += dw.weight
                 weighted_sum += dw.weight * norm

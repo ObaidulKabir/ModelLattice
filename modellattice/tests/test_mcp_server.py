@@ -133,3 +133,83 @@ def test_compare_models_with_dimension_ranks_by_cost(mcp_db):
     by_id = {row["offering_id"]: row for row in out}
     assert by_id[str(cheap.id)]["rank"] == 1
     assert by_id[str(cheap.id)]["coverage"] == 1.0
+
+
+# --- requirements: same rules as the REST API -----------------------------------------
+
+
+def _call(name, arguments):
+    """Through a real MCP client session, as an agent would call it."""
+    import asyncio
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from mcp_server.server import mcp
+
+    async def run():
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            return await session.call_tool(name, arguments)
+
+    return asyncio.run(run())
+
+
+def test_an_argument_the_tool_does_not_know_is_refused_by_name(mcp_db):
+    _offering(mcp_db, "OpenAI", "gpt-test")
+    ok = _call("recommend_model", {"task_profile": "structured-extraction@1"})
+    assert not ok.isError and "gpt-test" in ok.content[0].text
+
+    refused = _call("recommend_model", {"task_profile": "structured-extraction@1", "needs_vision": True})
+    assert refused.isError
+    assert "needs_vision" in refused.content[0].text and "input_modalities" in refused.content[0].text
+
+    bad_value = _call("recommend_model", {"task_profile": "structured-extraction@1", "requires": ["vision_input"]})
+    assert bad_value.isError and "vision_input" in bad_value.content[0].text
+
+
+def test_recommend_model_applies_and_reports_the_new_limits(mcp_db):
+    from mcp_server.server import recommend_model
+
+    text = _offering(mcp_db, "OpenAI", "gpt-text")
+    seeing = _offering(mcp_db, "OpenAI", "gpt-seeing")
+    seeing.model.modalities = ["text", "image"]
+    mcp_db.commit()
+
+    out = recommend_model(
+        "structured-extraction@1", input_modalities=["image"], min_context_tokens=1000,
+        avg_input_tokens=100_000, avg_output_tokens=500,
+    )
+    (rec,) = out["recommendations"]
+    assert rec["offering_id"] == str(seeing.id)
+    assert rec["unverified_constraints"] == ["min_context_tokens"]
+    assert rec["est_cost_per_1k_tasks_usd"] == 101.0
+    assert out["cost_assumptions"] == {"avg_input_tokens": 100_000, "avg_output_tokens": 500}
+    assert "no image" in next(e["reason"] for e in out["excluded"] if e["offering_id"] == str(text.id))
+
+
+def test_recommend_model_reports_a_bad_value_as_an_error(mcp_db):
+    from mcp_server.server import recommend_model
+
+    _offering(mcp_db, "OpenAI", "gpt-test")
+    for bad in ({"policy": "best_one"}, {"requires": ["vision_input"]}, {"current_offering_id": "not-an-id"}, {"min_context_tokens": 0}):
+        out = recommend_model("structured-extraction@1", **bad)
+        assert list(out) == ["error"], bad
+
+
+def test_recommend_model_gives_a_regional_address_for_residency(mcp_db):
+    from app.models.catalog import Deployment
+    from mcp_server.server import get_connection_info, recommend_model
+
+    o = _offering(mcp_db, "Google", "gemini-x")
+    mcp_db.add(Deployment(offering_id=o.id, region="europe-west1", data_residency="EU"))
+    mcp_db.commit()
+    (rec,) = recommend_model("structured-extraction@1", data_residency=["EU"])["recommendations"]
+    assert rec["connection"]["api_base_url"].startswith("https://europe-west1-aiplatform.googleapis.com/")
+    assert "generativelanguage" in get_connection_info(str(o.id))["connection"]["api_base_url"]
+
+
+def test_batch_only_listing_has_no_connection(mcp_db):
+    from mcp_server.server import find_models, get_connection_info
+
+    o = _offering(mcp_db, "OpenRouter", "acme/one:batch")
+    assert get_connection_info(str(o.id))["connection"] is None
+    assert find_models()[0]["connection"] is None
