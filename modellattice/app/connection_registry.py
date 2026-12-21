@@ -94,11 +94,27 @@ REGIONAL_SERVICES: dict[str, RegionalService] = {
 }
 
 
-def connection_for(provider_name: str, provider_model_name: str, residency_regions: list[str] | None = None) -> dict | None:
+# Hosts whose API lets a caller choose which of a listing's endpoints serves
+# a request: what to add to the request body. OpenRouter documents an
+# endpoint's tag as a valid `provider.order` entry; without fallbacks the
+# request never reaches an endpoint that wasn't checked.
+ENDPOINT_ROUTING = {
+    "OpenRouter": lambda routes: {"provider": {"order": routes, "allow_fallbacks": False}},
+}
+MAX_ROUTED_ENDPOINTS = 5
+
+
+def connection_for(
+    provider_name: str, provider_model_name: str, residency_regions: list[str] | None = None,
+    routes: list[str] | None = None,
+) -> dict | None:
     """The `connection` block for one offering - the only place that builds
     it, for REST, MCP and the dashboard. Pass `residency_regions` when the
     caller asked for data residency: the answer is then a regional address
-    or None, never the general one, which doesn't keep data in a region."""
+    or None, never the general one, which doesn't keep data in a region.
+    Pass `routes` (endpoint tags, best first) to keep the request on the
+    endpoints that were checked: `request_options` then holds what to add
+    to the request body, for at most MAX_ROUTED_ENDPOINTS of them."""
     if is_batch_slug(provider_model_name):
         return None
     if residency_regions is not None:
@@ -113,10 +129,13 @@ def connection_for(provider_name: str, provider_model_name: str, residency_regio
     info = connection_info_for(provider_name)
     if info is None:
         return None
-    return {
+    out = {
         "api_base_url": info.api_base_url, "model_id": provider_model_name,
         "auth_scheme": info.auth_scheme, "docs_url": info.docs_url,
     }
+    if routes and provider_name in ENDPOINT_ROUTING:
+        out["request_options"] = ENDPOINT_ROUTING[provider_name](list(routes)[:MAX_ROUTED_ENDPOINTS])
+    return out
 
 
 def seed_provider_urls(db: Session) -> int:

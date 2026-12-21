@@ -75,9 +75,11 @@ RANKABLE_DIMENSIONS: dict[str, RankableDimension] = {
     "parameter_count": RankableDimension("parameter_count", SubjectType.MODEL.value, True, "Parameter count", "parameters", "log"),
     "training_compute_flop": RankableDimension("training_compute_flop", SubjectType.MODEL.value, True, "Training compute", "FLOP", "log"),
     "max_context_tokens": RankableDimension("max_context_tokens", SubjectType.OFFERING.value, True, "Max context window", "tokens", "log"),
-    "intelligence_index": RankableDimension("intelligence_index", SubjectType.OFFERING.value, True, "Intelligence index"),
-    "coding_index": RankableDimension("coding_index", SubjectType.OFFERING.value, True, "Coding index"),
-    "agentic_index": RankableDimension("agentic_index", SubjectType.OFFERING.value, True, "Agentic index"),
+    # Third-party scores of the model itself (stored on the Model since
+    # migration b5d2f8a3c917), shared by every offering of it.
+    "intelligence_index": RankableDimension("intelligence_index", SubjectType.MODEL.value, True, "Intelligence index"),
+    "coding_index": RankableDimension("coding_index", SubjectType.MODEL.value, True, "Coding index"),
+    "agentic_index": RankableDimension("agentic_index", SubjectType.MODEL.value, True, "Agentic index"),
     "task_quality_score": RankableDimension("task_quality_score", SubjectType.OFFERING.value, True, "Task quality score"),
     # The only lower-is-better dimension - app/services/ranking.py must flip
     # the normalization direction for this one, never assume "higher wins".

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models.decision import RecommendationLog
+from app.schemas.evidence import EndpointOut
 from app.schemas.recommend import (
     Exclusion as ExclusionOut,
 )
@@ -25,6 +26,7 @@ from app.schemas.recommend import (
     RecommendResponse,
     Workload,
 )
+from app.services.evidence import sources_by_id
 from app.services.ranking import DimensionWeight, RankingError, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation
 from app.task_profiles import UnknownTaskProfile, validate_task_profile
@@ -64,6 +66,10 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
         workload=req.workload,
     )
 
+    sources = sources_by_id(db, [
+        evidence_id for c in result.candidates
+        for evidence_id in (c.quality_evidence_id, c.pricing_evidence_id, *(s.evidence_id for s in c.capability_scores))
+    ])
     recs = []
     for i, c in enumerate(result.candidates, start=1):
         recs.append(
@@ -81,6 +87,8 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                     sample_size=c.quality_sample_size,
                     status="evaluated" if c.quality_score is not None else "not_evaluated",
                     same_model_evaluation=c.same_model.as_dict() if c.same_model else None,
+                    scope=c.quality_scope,
+                    source=sources.get(c.quality_evidence_id),
                 ),
                 why=c.why,
                 unverified_constraints=c.unverified,
@@ -89,9 +97,13 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                     pricing_age_hours=c.pricing_age_hours, eval_age_days=c.eval_age_days, eval_stale=c.eval_stale,
                 ),
                 is_free_variant=c.is_free_variant,
-                capability_scores=[DimensionScoreOut(**dataclasses.asdict(s)) for s in c.capability_scores],
+                capability_scores=[
+                    DimensionScoreOut(**dataclasses.asdict(s), source=sources.get(s.evidence_id)) for s in c.capability_scores
+                ],
                 coverage=c.coverage,
                 connection=ConnectionOut(**c.connection) if c.connection else None,
+                pricing_source=sources.get(c.pricing_evidence_id),
+                endpoints=[EndpointOut(**e.as_dict()) for e in c.endpoints],
             )
         )
 

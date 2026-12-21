@@ -28,8 +28,10 @@ def _provider(db, name):
 def _measure(db, offering, key, value, status=MeasurementStatus.SUPPORTED.value, at=NOW, **kw):
     if db.get(AttributeDefinition, key) is None:
         db.add(AttributeDefinition(key=key, dimension="D00", label=key, value_type="number"))
+    on_model = key in ("intelligence_index", "coding_index", "agentic_index")  # third-party scores belong to the model
     db.add(Measurement(
-        subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key=key,
+        subject_type=(SubjectType.MODEL if on_model else SubjectType.OFFERING).value,
+        subject_id=offering.model_id if on_model else offering.id, attribute_key=key,
         value=value if isinstance(value, dict) else {"raw": value}, status=status, observed_at=at, **kw,
     ))
     db.commit()
@@ -252,7 +254,7 @@ def test_a_task_larger_than_the_context_window_is_excluded(client, db_session):
 # --- the same model on another host --------------------------------------------------------
 
 
-def test_evaluation_on_another_host_is_shown_but_not_ranked_on(client, db_session):
+def test_evaluation_on_another_host_follows_the_model_and_says_so(client, db_session):
     direct = _offering(db_session, "acme-one", provider="Acme")
     resold = _offering(db_session, "acme/one", provider="OpenRouter", model=direct.model)
     other = _offering(db_session, "other/two", provider="OpenRouter")
@@ -262,14 +264,15 @@ def test_evaluation_on_another_host_is_shown_but_not_ranked_on(client, db_sessio
     recs, _, out = _ask(client, policy="quality_first")
 
     quality = recs[str(direct.id)]["quality"]
-    assert quality["status"] == "not_evaluated" and quality["score"] is None  # still not this host's score
+    assert quality["status"] == "evaluated" and quality["score"] == 0.91 and quality["scope"] == "same_model"
     same = quality["same_model_evaluation"]
     assert same["offering_id"] == str(resold.id) and same["provider_name"] == "OpenRouter"
     assert (same["score"], same["ci_low"], same["ci_high"], same["sample_size"], same["maturity"]) == (0.91, 0.85, 0.95, 50, "S3")
-    assert any("through OpenRouter" in w and "not used in this ranking" in w for w in recs[str(direct.id)]["why"])
+    assert any("measured on the same model through OpenRouter" in w and "quantized" in w for w in recs[str(direct.id)]["why"])
+    assert recs[str(resold.id)]["quality"]["scope"] == "this_offering"
     assert recs[str(resold.id)]["quality"]["same_model_evaluation"] is None
-    assert recs[str(other.id)]["quality"]["same_model_evaluation"] is None
-    assert out["recommendations"][0]["offering_id"] == str(resold.id)
+    assert recs[str(other.id)]["quality"]["same_model_evaluation"] is None and recs[str(other.id)]["quality"]["scope"] is None
+    assert [r["offering_id"] for r in out["recommendations"]][-1] == str(other.id)  # the unevaluated model ranks last
 
 
 def test_same_model_evaluation_comes_from_the_best_evidence_for_this_profile(client, db_session):

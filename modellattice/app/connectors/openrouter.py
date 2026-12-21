@@ -8,10 +8,18 @@ model's developer (OpenAI, Anthropic, Google, ...) is resolved separately
 from the id prefix (Model.developer_id). See v0.1 Glossary: Model vs
 Offering vs Deployment.
 
+Per-provider endpoints: one listing is often served by several companies
+(one model had 63), each with its own price, limits, quantization and tool
+support. `fetch_raw` also reads each listing's endpoints API
+(ENDPOINTS_URL, keyless, one request per listing, 8 at a time) and
+`ingest()` stores every endpoint as an endpoint Deployment of the listing's
+Offering, with its own prices. A listing whose endpoints couldn't be read
+keeps the endpoints already on file.
+
 Caveats this connector is honest about rather than guessing:
-- No per-region/deployment data is published here, so no Deployment rows
-  are created by this connector (only direct-from-provider connectors can
-  give real residency evidence - a documented post-MVP item).
+- No region or residency is published for an endpoint (a tag such as
+  "wafer/us" is a name, not evidence of where data is processed), so
+  endpoint Deployments never set data_residency.
 - No training-data policy is published here, so `no_training_on_inputs`
   is left unset (unknown), never defaulted to False or True.
 - `supported_parameters` reflects what OpenRouter's own API surface
@@ -32,13 +40,18 @@ not the model's own developer - produced them.
 import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from app.connectors.base import RawOffering
+from app.connectors.base import RawEndpoint, RawOffering
 from app.connectors.developer_map import resolve_developer_name
+from app.services.variants import is_batch_slug
 
 MODELS_URL = "https://openrouter.ai/api/v1/models"
+ENDPOINTS_URL = "https://openrouter.ai/api/v1/models/{listing}/endpoints"
+_ENDPOINT_WORKERS = 8
+_HEADERS = {"User-Agent": "modellattice-connector/0.1"}
 
 # OpenRouter's `name` field appends a parenthetical for a commercial-tier
 # variant of the SAME underlying model - e.g. id "openai/gpt-6.1-terra" vs
@@ -70,11 +83,56 @@ def _to_float(value: str | None) -> float | None:
         return None
 
 
-def fetch_raw(timeout: float = 20.0) -> tuple[list[RawOffering], str, str]:
+def _to_int(value) -> int | None:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def parse_endpoints(payload: dict) -> list[RawEndpoint] | None:
+    """One listing's endpoints, or None if the response isn't the expected
+    shape (then the endpoints on file are kept, not retired)."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    endpoints = data.get("endpoints") if isinstance(data, dict) else None
+    if not isinstance(endpoints, list):
+        return None
+    out: dict[str, RawEndpoint] = {}
+    for e in endpoints:
+        route = e.get("tag") if isinstance(e, dict) else None
+        if not route or route in out:
+            continue
+        params = set(e.get("supported_parameters") or [])
+        pricing = e.get("pricing") or {}
+        quantization = e.get("quantization")
+        out[route] = RawEndpoint(
+            route=route,
+            host_name=e.get("provider_name") or route.split("/")[0],
+            quantization=None if quantization in (None, "", "unknown") else str(quantization),
+            service_tier=e.get("service_tier") or None,
+            status=e.get("status") if isinstance(e.get("status"), int) else None,
+            context_tokens=_to_int(e.get("context_length")),
+            max_output_tokens=_to_int(e.get("max_completion_tokens")),
+            supports_tool_calling="tools" in params,
+            supports_json_schema_output=bool({"response_format", "structured_outputs"} & params),
+            price_input_per_token_usd=_to_float(pricing.get("prompt")),
+            price_output_per_token_usd=_to_float(pricing.get("completion")),
+        )
+    return list(out.values())
+
+
+def fetch_endpoints(listing: str, timeout: float = 20.0) -> list[RawEndpoint] | None:
+    try:
+        resp = httpx.get(ENDPOINTS_URL.format(listing=listing), timeout=timeout, headers=_HEADERS)
+        resp.raise_for_status()
+        return parse_endpoints(json.loads(resp.text))
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+def fetch_raw(timeout: float = 20.0, with_endpoints: bool = True) -> tuple[list[RawOffering], str, str]:
     """Returns (items, raw_response_text, content_sha256) so the caller can
     record real evidence provenance (v0.1 Section 3, evidence before
-    assertion)."""
-    resp = httpx.get(MODELS_URL, timeout=timeout, headers={"User-Agent": "modellattice-connector/0.1"})
+    assertion). Each item's `endpoints` is filled in unless the listing is
+    batch-only or its endpoints couldn't be read (None)."""
+    resp = httpx.get(MODELS_URL, timeout=timeout, headers=_HEADERS)
     resp.raise_for_status()
     raw_text = resp.text
     content_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
@@ -127,4 +185,10 @@ def fetch_raw(timeout: float = 20.0) -> tuple[list[RawOffering], str, str]:
                 output_modalities=output_modalities or None,
             )
         )
+    if with_endpoints:
+        wanted = [i for i in items if not is_batch_slug(i.provider_model_name)]
+        with ThreadPoolExecutor(max_workers=_ENDPOINT_WORKERS) as pool:
+            for item, endpoints in zip(wanted, pool.map(lambda i: fetch_endpoints(i.provider_model_name, timeout), wanted)):
+                item.endpoints = endpoints
+                item.endpoints_source_uri = ENDPOINTS_URL.format(listing=item.provider_model_name)
     return items, raw_text, content_hash

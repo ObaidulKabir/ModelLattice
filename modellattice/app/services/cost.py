@@ -35,7 +35,7 @@ def get_current_prices(db: Session, offering_id: uuid.UUID) -> dict[str, PricePo
     rows = (
         db.execute(
             select(PricePoint)
-            .where(PricePoint.offering_id == offering_id, PricePoint.effective_to.is_(None))
+            .where(PricePoint.offering_id == offering_id, PricePoint.deployment_id.is_(None), PricePoint.effective_to.is_(None))
             .order_by(PricePoint.effective_from.desc())
         )
         .scalars()
@@ -55,7 +55,14 @@ def estimate_cost_per_1k_tasks(
 ) -> tuple[float | None, float | None]:
     """Returns (cost_per_1k_tasks_usd, pricing_age_hours), or (None, None)
     when either input or output token pricing is unavailable."""
-    prices = get_current_prices(db, offering_id)
+    return cost_from_prices(get_current_prices(db, offering_id), avg_input_tokens, avg_output_tokens)
+
+
+def cost_from_prices(
+    prices: dict[str, PricePoint], avg_input_tokens: int, avg_output_tokens: int, now: dt.datetime | None = None,
+) -> tuple[float | None, float | None]:
+    """estimate_cost_per_1k_tasks for price rows already loaded: an
+    offering's own, or one endpoint's (endpoint_prices)."""
     input_pp = prices.get(PriceType.INPUT_TOKEN.value)
     output_pp = prices.get(PriceType.OUTPUT_TOKEN.value)
     if input_pp is None or output_pp is None:
@@ -85,10 +92,24 @@ def estimate_cost_per_1k_tasks(
         return at.replace(tzinfo=dt.timezone.utc) if at.tzinfo is None else at
 
     stalest_verification = min(_verified(input_pp), _verified(output_pp))
-    now = dt.datetime.now(dt.timezone.utc)
+    now = now or dt.datetime.now(dt.timezone.utc)
     age_hours = (now - stalest_verification).total_seconds() / 3600
 
     return round(cost_per_1k_tasks, 4), round(age_hours, 1)
+
+
+def endpoint_prices(db: Session, deployment_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, PricePoint]]:
+    """Current price rows per endpoint (Deployment.route rows), one query."""
+    out: dict[uuid.UUID, dict[str, PricePoint]] = {}
+    if not deployment_ids:
+        return out
+    for row in db.execute(
+        select(PricePoint)
+        .where(PricePoint.deployment_id.in_(deployment_ids), PricePoint.effective_to.is_(None))
+        .order_by(PricePoint.effective_from.desc())
+    ).scalars():
+        out.setdefault(row.deployment_id, {}).setdefault(row.price_type, row)
+    return out
 
 
 def pricing_freshness(db: Session, now: dt.datetime | None = None) -> dict:
@@ -111,6 +132,7 @@ def pricing_freshness(db: Session, now: dt.datetime | None = None) -> dict:
         .join(Offering, Offering.id == PricePoint.offering_id)
         .where(
             PricePoint.effective_to.is_(None),
+            PricePoint.deployment_id.is_(None),
             Offering.lifecycle.not_in([OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value]),
         )
         .group_by(PricePoint.offering_id)

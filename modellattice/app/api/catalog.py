@@ -1,6 +1,7 @@
-"""GET /v1/models, /v1/offerings, /v1/compare, /v1/alternatives,
+"""GET /v1/models, /v1/models/{id}, /v1/offerings, /v1/offerings/{id},
+/v1/evidence/{id}, /v1/compare, /v1/alternatives,
 /v1/offerings/{id}/regression and POST /v1/estimate-cost (v0.2 Section
-8.1)."""
+8.1). Every fact returned names its source; GET /v1/evidence/{id} reads one."""
 import dataclasses
 import datetime as dt
 import uuid
@@ -13,10 +14,13 @@ from app.connection_registry import connection_for
 from app.db import get_db
 from app.models.catalog import Model, Offering
 from app.monitoring.regression import check_regression
-from app.schemas.catalog import ModelOut, OfferingOut, PricePointOut
+from app.schemas.catalog import ModelDetail, ModelOut, OfferingDetail, OfferingOut, PricePointOut
+from app.schemas.evidence import EvidenceOut
 from app.schemas.recommend import ConnectionOut
 from app.services.alternatives import find_alternatives
 from app.services.cost import estimate_cost_per_1k_tasks, get_current_prices
+from app.services.details import evidence_detail, model_detail, offering_detail, price_sources
+from app.services.evidence import sources_by_id
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
 from app.services.recommender import evaluate_offerings
 from app.task_profiles import UnknownTaskProfile, validate_task_profile
@@ -27,6 +31,27 @@ router = APIRouter(prefix="/v1", tags=["catalog"])
 @router.get("/models", response_model=list[ModelOut])
 def list_models(db: Session = Depends(get_db)):
     return db.execute(select(Model)).scalars().all()
+
+
+@router.get("/models/{model_id}", response_model=ModelDetail)
+def get_model(model_id: uuid.UUID, db: Session = Depends(get_db)):
+    """A model, whoever serves it: facts about the model itself, ModelLattice
+    evaluations (with the offering each was measured through) and its
+    offerings."""
+    detail = model_detail(db, model_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="model not found")
+    return detail
+
+
+@router.get("/evidence/{evidence_id}", response_model=EvidenceOut)
+def get_evidence(evidence_id: uuid.UUID, db: Session = Depends(get_db)):
+    """One source: what kind it is, who stands behind it (origin), where it
+    was read and how."""
+    detail = evidence_detail(db, evidence_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="evidence not found")
+    return detail
 
 
 @router.get("/offerings", response_model=list[OfferingOut])
@@ -62,12 +87,22 @@ def list_offerings(
     return out
 
 
+@router.get("/offerings/{offering_id}", response_model=OfferingDetail)
+def get_offering(offering_id: uuid.UUID, db: Session = Depends(get_db)):
+    """One offering: its prices, the facts measured on it, and the companies
+    (endpoints) serving it, each with its source."""
+    detail = offering_detail(db, offering_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="offering not found")
+    return detail
+
+
 @router.get("/offerings/{offering_id}/prices", response_model=list[PricePointOut])
 def offering_prices(offering_id: uuid.UUID, db: Session = Depends(get_db)):
     prices = get_current_prices(db, offering_id)
     if not prices:
         return []
-    return list(prices.values())
+    return price_sources(db, list(prices.values()))
 
 
 @router.get("/offerings/{offering_id}/regression")
@@ -119,6 +154,7 @@ def compare_offerings(
     candidates = evaluate_offerings(db, offering_ids, task_profile)
     if not candidates:
         raise HTTPException(status_code=404, detail="no matching offerings found")
+    sources = sources_by_id(db, [c.quality_evidence_id for c in candidates])
     rows = [
         {
             "offering_id": c.offering.id,
@@ -137,6 +173,8 @@ def compare_offerings(
                 "eval_stale": c.eval_stale,
                 "is_free_variant": c.is_free_variant,
                 "same_model_evaluation": c.same_model.as_dict() if c.same_model else None,
+                "scope": c.quality_scope,
+                "source": sources[c.quality_evidence_id].model_dump(mode="json") if c.quality_evidence_id in sources else None,
             },
             "evidence": c.evidence,
         }
@@ -161,6 +199,7 @@ def compare_offerings(
 
     by_id = {r["offering_id"]: r for r in rows}
     ordered_ids = sorted(by_id, key=lambda oid: rank_sort_key(ranked[oid]))
+    score_sources = sources_by_id(db, [s.evidence_id for r in ranked.values() for s in r.dimension_scores])
     out = []
     for position, oid in enumerate(ordered_ids, start=1):
         r = ranked[oid]
@@ -171,7 +210,13 @@ def compare_offerings(
                 "mode": mode,
                 "composite_score": r.composite_score,
                 "coverage": r.coverage,
-                "capability_scores": [dataclasses.asdict(s) for s in r.dimension_scores],
+                "capability_scores": [
+                    {
+                        **{k: v for k, v in dataclasses.asdict(s).items() if k != "evidence_id"},
+                        "source": score_sources[s.evidence_id].model_dump(mode="json") if s.evidence_id in score_sources else None,
+                    }
+                    for s in r.dimension_scores
+                ],
             }
         )
     return out

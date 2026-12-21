@@ -73,9 +73,11 @@ def test_unknown_quality_does_not_exclude_candidate(client, db_session):
 def _score_offering(db, offering, key, value):
     if db.get(AttributeDefinition, key) is None:
         db.add(AttributeDefinition(key=key, dimension="D03", label=key, value_type="number"))
+    on_model = key in ("intelligence_index", "coding_index", "agentic_index")  # third-party scores belong to the model
     db.add(
         Measurement(
-            subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key=key,
+            subject_type=(SubjectType.MODEL if on_model else SubjectType.OFFERING).value,
+            subject_id=offering.model_id if on_model else offering.id, attribute_key=key,
             value={"raw": value}, status=MeasurementStatus.SUPPORTED.value,
             observed_at=dt.datetime.now(dt.timezone.utc),
         )

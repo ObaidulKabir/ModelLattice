@@ -22,7 +22,9 @@ def _offering(db, name, value=None, key="intelligence_index"):
     if value is not None:
         db.add(
             Measurement(
-                subject_type=SubjectType.OFFERING.value, subject_id=o.id, attribute_key=key, value={"raw": value},
+                # third-party scores belong to the model, everything else to the offering
+                subject_type=(SubjectType.MODEL if key in ("intelligence_index", "coding_index", "agentic_index") else SubjectType.OFFERING).value,
+                subject_id=o.model_id if key in ("intelligence_index", "coding_index", "agentic_index") else o.id, attribute_key=key, value={"raw": value},
                 status=MeasurementStatus.SUPPORTED.value, observed_at=dt.datetime.now(dt.timezone.utc),
             )
         )

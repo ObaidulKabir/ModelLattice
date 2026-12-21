@@ -37,3 +37,7 @@ class PricePoint(Base):
     # effective_from (never claim a verification that wasn't recorded).
     last_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     source_evidence_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("evidence_source.id"))
+    # Set only for one endpoint's price (Deployment.route). Rows without it
+    # are the offering's own price, and every offering-level reader filters
+    # on `deployment_id IS NULL`.
+    deployment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("deployment.id"), index=True)

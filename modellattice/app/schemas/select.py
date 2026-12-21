@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.capabilities import CAPABILITY_BY_ID, DOMAINS
+from app.schemas.evidence import EndpointOut, SourceOut  # noqa: F401  (SourceOut is part of this contract)
 from app.schemas.recommend import (
     ConnectionOut,
     Exclusion,
@@ -98,12 +99,6 @@ class SelectRequest(_StrictRequest):
 # ---------------------------------------------------------------- response
 
 
-class SourceOut(BaseModel):
-    type: str
-    uri: str | None = None
-    method: str | None = None
-
-
 class CapabilityEvidence(BaseModel):
     capability: str
     status: str  # supported | not_evaluated | withdrawn | conflicting
@@ -119,7 +114,11 @@ class CapabilityEvidence(BaseModel):
     observed_at: dt.datetime | None = None
     last_verified_at: dt.datetime | None = None
     freshness: str  # current | outdated | conflicting | withdrawn | unknown
-    same_model_evaluation: SameModelEvaluation | None = None
+    same_model_evaluation: SameModelEvaluation | None = None  # where it was measured, when scope is same_model
+    # Whose evidence it is: "model" (a fact about the model, whoever serves
+    # it), "this_offering", "same_model" (measured on another offering of the
+    # model; ranked on, as quality belongs to the model) or null (none).
+    scope: str | None = None
 
 
 class CostOut(BaseModel):
@@ -156,6 +155,11 @@ class SelectCandidate(BaseModel):
     is_free_variant: bool
     why: list[str]
     connection: ConnectionOut | None = None
+    pricing_source: SourceOut | None = None
+    endpoints: list[EndpointOut] = Field(
+        default_factory=list,
+        description="the offering's endpoints that meet the request, best first; cost and context are the first one's",
+    )
 
 
 class ScoredOn(BaseModel):

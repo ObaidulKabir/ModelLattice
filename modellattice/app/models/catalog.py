@@ -8,7 +8,7 @@ separate again from a specific Deployment (region/hardware/serving config).
 import datetime as dt
 import uuid
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -80,9 +80,17 @@ class Offering(Base):
 
 
 class Deployment(Base):
-    """A specific endpoint/region/serving configuration of an Offering."""
+    """A specific endpoint/region/serving configuration of an Offering.
+
+    Two kinds today. A region row (Google's Vertex AI regions) sets region
+    and data_residency. An endpoint row (one company serving an OpenRouter
+    listing) sets route and host_name, plus its own limits, features and
+    prices (PricePoint.deployment_id). An endpoint row says nothing about
+    where data is processed: OpenRouter doesn't publish that.
+    """
 
     __tablename__ = "deployment"
+    __table_args__ = (Index("uq_deployment_offering_route", "offering_id", "route", unique=True),)
 
     id: Mapped[uuid.UUID] = uuid_pk()
     offering_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("offering.id"), nullable=False)
@@ -96,4 +104,20 @@ class Deployment(Base):
     # without a trace to where it came from (v0.1 Section 3).
     source_evidence_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("evidence_source.id"))
 
+    # Endpoint rows only. `route` is what the host's own API takes to send a
+    # request to exactly this endpoint (OpenRouter: provider.order).
+    host_name: Mapped[str | None] = mapped_column(String(128))
+    route: Mapped[str | None] = mapped_column(String(128))
+    service_tier: Mapped[str | None] = mapped_column(String(32))  # None = the standard tier
+    status: Mapped[int | None] = mapped_column(Integer)  # as the host reports it; 0 is normal
+    context_tokens: Mapped[int | None] = mapped_column(Integer)
+    max_output_tokens: Mapped[int | None] = mapped_column(Integer)
+    features: Mapped[dict | None] = mapped_column(JSON)  # e.g. {"tool_calling": true, "json_schema_output": false}
+    last_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    retired_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))  # no longer listed; never deleted
+
     offering: Mapped[Offering] = relationship(back_populates="deployments")
+
+    @property
+    def is_endpoint(self) -> bool:
+        return self.route is not None

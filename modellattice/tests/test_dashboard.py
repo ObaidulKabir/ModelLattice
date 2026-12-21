@@ -103,7 +103,7 @@ def _offering_with_index(db, name, value):
     if value is not None:
         db.add(
             Measurement(
-                subject_type=SubjectType.OFFERING.value, subject_id=o.id, attribute_key="intelligence_index",
+                subject_type=SubjectType.MODEL.value, subject_id=o.model_id, attribute_key="intelligence_index",
                 value={"raw": value}, status=MeasurementStatus.SUPPORTED.value,
                 observed_at=dt.datetime.now(dt.timezone.utc),
             )
