@@ -12,7 +12,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.capabilities import CAPABILITY_BY_ID, DOMAINS
+from app.capabilities import CAPABILITY_BY_ID, DOMAIN_BY_ID
 from app.schemas.evidence import EndpointOut, SourceOut  # noqa: F401  (SourceOut is part of this contract)
 from app.schemas.recommend import (
     ConnectionOut,
@@ -35,7 +35,9 @@ class Requirements(_StrictRequest):
     )
     output_modalities: list[OutputModality] = Field(default_factory=list, description="every type the model must produce")
     capabilities: list[str] = Field(default_factory=list, description="ids from GET /v1/capabilities")
-    domains: list[str] = Field(default_factory=list, description="knowledge domains; none has evidence yet")
+    domains: list[str] = Field(
+        default_factory=list, description="knowledge domains from GET /v1/capabilities, ranked on like graded capabilities",
+    )
 
     @field_validator("capabilities")
     @classmethod
@@ -51,13 +53,13 @@ class Requirements(_StrictRequest):
     @field_validator("domains")
     @classmethod
     def _known_domains(cls, value: list[str]) -> list[str]:
-        unknown = [d for d in value if d not in DOMAINS]
+        unknown = [d for d in value if d not in DOMAIN_BY_ID]
         if unknown:
             raise ValueError(
-                f"no evidence for domain {', '.join(unknown)}: ModelLattice has no knowledge-domain evaluations yet, "
-                "so a domain can't be checked; leave `domains` empty"
+                f"unknown domain {', '.join(unknown)}; valid: {', '.join(DOMAIN_BY_ID)}. "
+                "Only domains with published evidence are listed"
             )
-        return value
+        return list(dict.fromkeys(value))
 
 
 class SelectConstraints(_StrictRequest):
@@ -133,6 +135,8 @@ class CostOut(BaseModel):
     per_task_usd: float
     per_1k_tasks_usd: float
     pricing_age_hours: float | None = None
+    breakdown: dict[str, float] = Field(default_factory=dict, description="per 1,000 tasks, by charge")
+    long_context_tier: int | None = None  # the prompt size over which the prices used apply, when a tier applied
 
 
 class ModelRef(BaseModel):

@@ -150,6 +150,12 @@ def recommend_model(
     avg_output_tokens: int | None = None,
     min_uptime_percent: float | None = None,
     min_quantization_bits: int | None = None,
+    avg_reasoning_tokens: int | None = None,
+    cached_input_share: float | None = None,
+    avg_audio_input_tokens: int | None = None,
+    avg_audio_output_tokens: int | None = None,
+    requests_per_task: int | None = None,
+    web_searches_per_task: int | None = None,
 ) -> dict:
     """Get a ranked, explainable model recommendation for a task, under
     the given constraints. State every hard limit you have: an argument or
@@ -158,7 +164,12 @@ def recommend_model(
     `unverified_constraints`; treat it as unknown, not as met.
     `input_modalities` are the types you will send ('file' for documents
     such as PDF). Pass `avg_input_tokens`/`avg_output_tokens` for your
-    typical task, or costs assume 500/300 (see `cost_assumptions`).
+    typical task, or costs assume 500/300 (see `cost_assumptions`). Also
+    `avg_reasoning_tokens`, `cached_input_share` (0-1),
+    `avg_audio_input_tokens`/`avg_audio_output_tokens`, `requests_per_task`
+    and `web_searches_per_task` when they apply: each published charge is
+    counted (`cost_breakdown`), and one with no price on file makes the cost
+    unknown. Images, video and files aren't costed; `why` says so.
     `task_profile` must be one of the measured
     profiles (structured-extraction@1, code-edit@1, tool-use-agent@1,
     rag-qa@1, summarization@1, translation-en-bn@1 for English to Bangla,
@@ -181,10 +192,13 @@ def recommend_model(
     the provider's regional address instead."""
     try:
         validate_task_profile(task_profile, allow_none=False)
-        workload = None
-        if avg_input_tokens is not None or avg_output_tokens is not None:
-            sizes = {"avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens}
-            workload = {k: v for k, v in sizes.items() if v is not None}
+        sizes = {
+            "avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens,
+            "avg_reasoning_tokens": avg_reasoning_tokens, "cached_input_share": cached_input_share,
+            "avg_audio_input_tokens": avg_audio_input_tokens, "avg_audio_output_tokens": avg_audio_output_tokens,
+            "requests_per_task": requests_per_task, "web_searches_per_task": web_searches_per_task,
+        }
+        workload = {k: v for k, v in sizes.items() if v is not None} or None
         # The REST request model, so that both surfaces refuse the same things.
         req = RecommendRequest(
             task_profile=task_profile, policy=policy, mode=mode, dimensions=dimensions or [], workload=workload,
@@ -270,6 +284,8 @@ def recommend_model(
                     "connection": c.connection,
                     "pricing_source": _source(c.pricing_evidence_id),
                     "p95_latency_ms": c.p95_latency_ms,
+                    "cost_breakdown": c.cost_breakdown,
+                    "long_context_tier": c.long_context_tier,
                     "latency_source": _source(c.latency_evidence_id),
                     "endpoints": [_plain(e.as_dict()) for e in c.endpoints],
                     "capability_scores": [
@@ -373,7 +389,9 @@ def compare_models(
 @mcp.tool()
 def estimate_cost(offering_id: str, avg_input_tokens: int = 500, avg_output_tokens: int = 300) -> dict:
     """Estimate the cost per 1,000 tasks for an offering given an average
-    input/output token workload."""
+    input/output token workload (a per-request fee on file is included).
+    For reasoning, caching, audio or web searches use recommend_model or
+    select_models, which take the whole task size."""
     db = SessionLocal()
     try:
         cost, age_hours = estimate_cost_per_1k_tasks(db, uuid.UUID(offering_id), avg_input_tokens, avg_output_tokens)
@@ -520,7 +538,9 @@ def get_evidence(evidence_id: str) -> dict:
 def list_capabilities() -> dict:
     """The capability list for select_models: the capability ids it accepts,
     whether each is a yes/no requirement or a graded score, and the evidence
-    behind each. Knowledge domains have no evidence yet."""
+    behind each; and the knowledge domains (mathematics, science, law,
+    medicine, ...) it accepts in `domains`, each with the published score it
+    ranks on."""
     return capability_list()
 
 
@@ -547,14 +567,24 @@ def select_models(
     limit: int = 10,
     min_uptime_percent: float | None = None,
     min_quantization_bits: int | None = None,
+    avg_reasoning_tokens: int | None = None,
+    cached_input_share: float | None = None,
+    avg_audio_input_tokens: int | None = None,
+    avg_audio_output_tokens: int | None = None,
+    requests_per_task: int | None = None,
+    web_searches_per_task: int | None = None,
 ) -> dict:
     """Choose a model and provider for a job (selection contract v1, the same
     as POST /v1/select). Describe what you will send (`input_modalities`,
     'file' for documents such as PDF), what you need back, the `capabilities`
-    you need (ids from list_capabilities), your typical task size and your
-    limits. Returns ranked candidates, each with the evidence for every
-    requested capability (origin, source, dates, freshness), cost per task,
-    trade-offs and a `connection` to call the provider directly with your own
+    you need (ids from list_capabilities), any knowledge `domains` (also from
+    list_capabilities; ranked on a published score at the model's best
+    setting, never proof of fitness for clinical or legal decisions), your
+    typical task size (tokens,
+    plus reasoning, cached share, audio, requests and web searches per task
+    when they apply) and your limits. Returns ranked candidates, each with
+    the evidence for every requested capability (origin, source, dates,
+    freshness), cost per task with its breakdown by charge, trade-offs and a `connection` to call the provider directly with your own
     key. A limit with no evidence to check it is listed in
     `unverified_constraints`: treat it as unknown, not as met. Anything this
     tool doesn't understand is an error, never ignored."""
@@ -572,7 +602,14 @@ def select_models(
                 "require_capability_evidence": require_capability_evidence,
                 "min_uptime_percent": min_uptime_percent, "min_quantization_bits": min_quantization_bits,
             },
-            workload={"avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens},
+            workload={
+                "avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens,
+                **{k: v for k, v in {
+                    "avg_reasoning_tokens": avg_reasoning_tokens, "cached_input_share": cached_input_share,
+                    "avg_audio_input_tokens": avg_audio_input_tokens, "avg_audio_output_tokens": avg_audio_output_tokens,
+                    "requests_per_task": requests_per_task, "web_searches_per_task": web_searches_per_task,
+                }.items() if v is not None},
+            },
             preferences={"quality": quality_weight, "cost": cost_weight, "latency": latency_weight},
             include_free_variants=include_free_variants, limit=limit,
         )

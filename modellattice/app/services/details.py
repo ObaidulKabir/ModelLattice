@@ -23,7 +23,7 @@ from app.schemas.catalog import (
 )
 from app.schemas.evidence import EvidenceOut
 from app.schemas.recommend import ConnectionOut
-from app.services.cost import endpoint_prices, get_current_prices
+from app.services.cost import current_price_rows, endpoint_prices
 from app.services.evidence import evidence_out, sources_by_id
 from app.services.ranking import _EPOCH
 
@@ -46,6 +46,7 @@ def _fact(m: Measurement, sources: dict) -> dict:
         task_profile=(m.context or {}).get("task_profile"), ci=value.get("ci") if usable else None,
         sample_size=m.sample_size, maturity=m.maturity, missing_reason=m.missing_reason,
         observed_at=m.observed_at, last_verified_at=m.last_verified_at or m.observed_at, source=sources.get(m.evidence_id),
+        benchmark_run=(m.context or None) if (m.context or {}).get("benchmark") else None,
     )
 
 
@@ -111,7 +112,7 @@ def offering_detail(db: Session, offering_id: uuid.UUID) -> OfferingDetail | Non
     ).scalar_one_or_none()
     if o is None:
         return None
-    prices = list(get_current_prices(db, o.id).values())
+    prices = current_price_rows(db, o.id)
     facts = _newest_per_key(list(db.execute(select(Measurement).where(
         Measurement.subject_type == SubjectType.OFFERING.value, Measurement.subject_id == o.id,
     )).scalars()))

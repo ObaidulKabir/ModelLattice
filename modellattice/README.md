@@ -192,6 +192,16 @@ app/connectors/
                     Offering, unchanged for every other caller) rather
                     than duplicating the append-only/idempotent-rewrite
                     logic for Model-level attributes.
+  epoch_benchmarks.py  Epoch AI's Benchmarking Hub archive
+                    (epoch.ai/data/benchmark_data.zip, CC BY 4.0): Epoch's
+                    own runs of GPQA Diamond and OTIS Mock AIME 2024-2025,
+                    stored on the Model as the `science` and `mathematics`
+                    domain scores. A run attaches only by exact id (setting
+                    suffix removed; a snapshot date too when Epoch ran one
+                    dated snapshot), with matching developers. The best
+                    setting is kept and named in the measurement's context.
+                    A missing file or column fails the run rather than
+                    withdrawing scores that are still published.
 app/relationships/infer.py  UMRG v0 relationship inference: naming-
   convention tiers (Pro/Mini/Nano/Lite suffix, Anthropic's Haiku/Sonnet/
   Opus line), version lineage (same family name with a trailing bare
@@ -1064,8 +1074,16 @@ for every requested capability (origin, source, dates, freshness), a cost
 per task, its trade-off against the top choice, and a connection. Measured
 scores are ranked on the lower end of their interval. `GET /v1/capabilities`
 (MCP: `list_capabilities`) lists what can be asked for. It holds only
-capabilities with evidence behind them, so knowledge domains are refused
-until they are evaluated.
+capabilities with evidence behind them.
+
+Knowledge domains go in `requirements.domains`: `mathematics`, `science`
+(physics, chemistry and biology as one score), `engineering`, `medicine`,
+`law`, `finance`, `economics` and `business_operations`. Each ranks on one
+published score of the model, at the best setting its source tested:
+Epoch AI's own runs of OTIS Mock AIME and GPQA Diamond
+(`app/connectors/epoch_benchmarks.py`), and Artificial Analysis's domain
+indexes from OpenRouter's catalog. A high score in a field is not evidence
+that a model is fit to make decisions in it.
 
 ### What a recommendation promises
 
@@ -1087,7 +1105,18 @@ endpoint `min_uptime_percent` (over the last day) and
 - **Costs use your task size.** Pass `"workload": {"avg_input_tokens":
   100000, "avg_output_tokens": 500}`; the default is 500/300. The response
   repeats what was used in `cost_assumptions`. An offering whose context
-  window can't hold the stated task is excluded.
+  window can't hold one request of the task is excluded.
+- **Every published charge is counted.** The workload can also give
+  `avg_reasoning_tokens`, `cached_input_share`, `avg_audio_input_tokens`,
+  `avg_audio_output_tokens`, `requests_per_task` and
+  `web_searches_per_task`. OpenRouter's prices for cache reads and writes,
+  reasoning, audio, per request and per web search are stored, and so are
+  its long-context tiers (`price_point.min_prompt_tokens`: the price for a
+  request whose prompt is over that size). Each answer has a `cost_breakdown`
+  and says which tier applied. A charge the task needs with no price on
+  file makes the cost unknown, never smaller. Image, video and file inputs
+  aren't costed (their size in tokens isn't published per model), so a
+  cost ceiling for such a task is reported unverified.
 - **Quality belongs to the model; price and limits to the offering.** A
   third-party score (Artificial Analysis indexes) is stored once on the
   model and applies to every offering of it. A ModelLattice evaluation is

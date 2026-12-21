@@ -44,8 +44,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from app.connectors.base import RawEndpoint, RawOffering
+from app.connectors.base import DOMAIN_INDEX_KEYS, RawEndpoint, RawOffering
 from app.connectors.developer_map import resolve_developer_name
+from app.models.types import PriceType
 from app.services.variants import is_batch_slug
 
 MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -83,6 +84,52 @@ def _to_float(value: str | None) -> float | None:
         return None
 
 
+# OpenRouter's pricing object, by its documentation
+# (https://openrouter.ai/docs/api-reference/models/get-models): these are per
+# token, or per request / per web search. `image` and `image_output` are left
+# out: documented as per image, but published at the per-token prompt rate.
+_PER_TOKEN_PRICES = {
+    "input_cache_read": PriceType.CACHED_INPUT_TOKEN.value,
+    "input_cache_write": PriceType.CACHE_WRITE_TOKEN.value,  # the default (5-minute) cache
+    "internal_reasoning": PriceType.REASONING_TOKEN.value,
+    "audio": PriceType.AUDIO_INPUT_TOKEN.value,
+    "audio_output": PriceType.AUDIO_OUTPUT_TOKEN.value,
+}
+_PER_UNIT_PRICES = {"request": PriceType.REQUEST.value, "web_search": PriceType.WEB_SEARCH.value}
+# Prices an override entry can carry; every other key is a condition.
+_OVERRIDE_PRICES = {
+    "prompt": PriceType.INPUT_TOKEN.value, "completion": PriceType.OUTPUT_TOKEN.value,
+    "input_cache_read": PriceType.CACHED_INPUT_TOKEN.value, "input_cache_write": PriceType.CACHE_WRITE_TOKEN.value,
+    "audio": PriceType.AUDIO_INPUT_TOKEN.value,
+}
+_OVERRIDE_PRICE_KEYS = set(_OVERRIDE_PRICES) | {"input_audio_cache", "input_cache_write_1h"}
+
+
+def parse_pricing(pricing: dict) -> tuple[dict[str, float], dict[int, dict[str, float]]]:
+    """(extra prices, long-context tiers) from a pricing object. Amounts per
+    1M tokens, or per request / search. A zero or negative price is left
+    out. Only overrides whose one condition is min_prompt_tokens become
+    tiers: time-of-day prices and conditions this code doesn't know are
+    skipped, as OpenRouter asks."""
+    extra: dict[str, float] = {}
+    for key, price_type in (*_PER_TOKEN_PRICES.items(), *_PER_UNIT_PRICES.items()):
+        value = _to_float(pricing.get(key))
+        if value is not None and value > 0:
+            extra[price_type] = value * 1_000_000 if key in _PER_TOKEN_PRICES else value
+    tiers: dict[int, dict[str, float]] = {}
+    for entry in pricing.get("overrides") or []:
+        if not isinstance(entry, dict) or set(entry) - _OVERRIDE_PRICE_KEYS != {"min_prompt_tokens"}:
+            continue
+        threshold = entry["min_prompt_tokens"]
+        if not isinstance(threshold, int) or isinstance(threshold, bool) or threshold <= 0:
+            continue
+        for key, price_type in _OVERRIDE_PRICES.items():
+            value = _to_float(entry.get(key))
+            if value is not None and value > 0:
+                tiers.setdefault(threshold, {})[price_type] = value * 1_000_000
+    return extra, tiers
+
+
 def _to_int(value) -> int | None:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
@@ -106,6 +153,7 @@ def parse_endpoints(payload: dict) -> list[RawEndpoint] | None:
             continue
         params = set(e.get("supported_parameters") or [])
         pricing = e.get("pricing") or {}
+        extra, tiers = parse_pricing(pricing)
         quantization = e.get("quantization")
         out[route] = RawEndpoint(
             route=route,
@@ -122,6 +170,8 @@ def parse_endpoints(payload: dict) -> list[RawEndpoint] | None:
             # Only the day's figure is kept: the connector runs every few hours,
             # so the 5- and 30-minute ones would be stale whenever they're read.
             uptime_1d=_percent(e.get("uptime_last_1d")),
+            extra_prices=extra,
+            price_tiers=tiers,
         )
     return list(out.values())
 
@@ -167,6 +217,7 @@ def fetch_raw(timeout: float = 20.0, with_endpoints: bool = True) -> tuple[list[
         context_length = top_provider.get("context_length") or m.get("context_length")
 
         pricing = m.get("pricing") or {}
+        extra_prices, price_tiers = parse_pricing(pricing)
         aa = (m.get("benchmarks") or {}).get("artificial_analysis") or {}
 
         items.append(
@@ -190,7 +241,10 @@ def fetch_raw(timeout: float = 20.0, with_endpoints: bool = True) -> tuple[list[
                 intelligence_index=aa.get("intelligence_index"),
                 coding_index=aa.get("coding_index"),
                 agentic_index=aa.get("agentic_index"),
+                domain_indexes={k: float(aa[k]) for k in DOMAIN_INDEX_KEYS if isinstance(aa.get(k), (int, float))},
                 output_modalities=output_modalities or None,
+                extra_prices=extra_prices,
+                price_tiers=price_tiers,
             )
         )
     if with_endpoints:

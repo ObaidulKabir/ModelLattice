@@ -8,7 +8,7 @@ authoritative table).
 import datetime as dt
 import uuid
 
-from sqlalchemy import DateTime, Float, ForeignKey, String, func
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -41,3 +41,8 @@ class PricePoint(Base):
     # are the offering's own price, and every offering-level reader filters
     # on `deployment_id IS NULL`.
     deployment_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("deployment.id"), index=True)
+    # A long-context tier: this price replaces the base price of its type
+    # for a request whose prompt is strictly over this many tokens. NULL is
+    # the base price, and every reader that wants one price per type filters
+    # on `min_prompt_tokens IS NULL`.
+    min_prompt_tokens: Mapped[int | None] = mapped_column(Integer)

@@ -19,6 +19,7 @@ from app.models.catalog import Model, Offering, Provider
 from app.models.measurement import AttributeDefinition, Measurement
 from app.models.pricing import PricePoint
 from app.models.types import MeasurementStatus, PriceType, SubjectType
+from app.schemas.recommend import Workload
 
 
 @pytest.fixture()
@@ -182,7 +183,7 @@ def test_recommend_model_applies_and_reports_the_new_limits(mcp_db):
     assert rec["offering_id"] == str(seeing.id)
     assert rec["unverified_constraints"] == ["min_context_tokens"]
     assert rec["est_cost_per_1k_tasks_usd"] == 101.0
-    assert out["cost_assumptions"] == {"avg_input_tokens": 100_000, "avg_output_tokens": 500}
+    assert out["cost_assumptions"] == {**Workload().model_dump(), "avg_input_tokens": 100_000, "avg_output_tokens": 500}
     assert "no image" in next(e["reason"] for e in out["excluded"] if e["offering_id"] == str(text.id))
 
 

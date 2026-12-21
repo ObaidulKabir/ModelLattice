@@ -32,8 +32,8 @@ from app.attribute_registry import RANKABLE_DIMENSIONS, RankableDimension
 from app.models.catalog import Offering
 from app.models.measurement import Measurement
 from app.models.pricing import PricePoint
-from app.models.types import MeasurementStatus, OfferingLifecycle, PriceType, SubjectType
-from app.services.cost import DEFAULT_AVG_INPUT_TOKENS, DEFAULT_AVG_OUTPUT_TOKENS, _is_known_price
+from app.models.types import MeasurementStatus, OfferingLifecycle, SubjectType
+from app.services.cost import DEFAULT_AVG_INPUT_TOKENS, DEFAULT_AVG_OUTPUT_TOKENS, cost_from_prices
 
 COST_KEY = "cost_per_1k_tasks_usd"
 # Not a Measurement-backed attribute (cost is derived from PricePoint), so it
@@ -249,30 +249,18 @@ def reference_population(
 
 
 def _cost_values(db: Session, offering_ids: set[uuid.UUID], tokens: TaskTokens = DEFAULT_TOKENS) -> dict[uuid.UUID, float | None]:
-    """Catalog-wide cost per 1k tasks from ONE query of current price rows,
-    mirroring estimate_cost_per_1k_tasks (per_1m_tokens, PriceState.KNOWN
-    only - a non-known price, e.g. OpenRouter's variable-price routers, has
-    no real amount to use)."""
+    """Catalog-wide cost per 1k tasks from ONE query of current base price
+    rows, computed exactly as estimate_cost_per_1k_tasks does (a non-known
+    price, e.g. OpenRouter's variable-price routers, has no amount to use)."""
     prices: dict[uuid.UUID, dict[str, PricePoint]] = {}
     stmt = (
         select(PricePoint)
-        .where(PricePoint.effective_to.is_(None), PricePoint.deployment_id.is_(None))
+        .where(PricePoint.effective_to.is_(None), PricePoint.deployment_id.is_(None), PricePoint.min_prompt_tokens.is_(None))
         .order_by(PricePoint.effective_from.desc())
     )
     for p in db.execute(stmt).scalars():
         prices.setdefault(p.offering_id, {}).setdefault(p.price_type, p)
-    out: dict[uuid.UUID, float | None] = {}
-    for oid in offering_ids:
-        inp = prices.get(oid, {}).get(PriceType.INPUT_TOKEN.value)
-        outp = prices.get(oid, {}).get(PriceType.OUTPUT_TOKEN.value)
-        if inp is None or outp is None or inp.unit != "per_1m_tokens" or outp.unit != "per_1m_tokens":
-            out[oid] = None
-        elif not _is_known_price(inp) or not _is_known_price(outp):
-            out[oid] = None
-        else:
-            per_task = (tokens[0] / 1e6) * inp.amount + (tokens[1] / 1e6) * outp.amount
-            out[oid] = round(per_task * 1000, 4)
-    return out
+    return {oid: cost_from_prices(prices.get(oid, {}), tokens[0], tokens[1])[0] for oid in offering_ids}
 
 
 def _transform(value: float | None, dim: RankableDimension) -> float | None:

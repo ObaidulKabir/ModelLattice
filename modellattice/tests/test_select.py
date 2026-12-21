@@ -11,6 +11,7 @@ from app.models.decision import RecommendationLog
 from app.models.measurement import AttributeDefinition, EvidenceSource, Measurement
 from app.models.pricing import PricePoint
 from app.models.types import MeasurementStatus, PriceType, SubjectType
+from app.schemas.recommend import Workload
 
 NOW = dt.datetime.now(dt.timezone.utc)
 EXTRACTION = "structured-extraction@1"
@@ -86,7 +87,7 @@ def _ids(out):
 @pytest.mark.parametrize("body, named", [
     ({"requirements": {"capabilities": ["vision"]}}, "input_modalities"),
     ({"requirements": {"capabilities": ["reasoning"]}}, "general_reasoning"),
-    ({"requirements": {"domains": ["medicine"]}}, "no knowledge-domain evaluations"),
+    ({"requirements": {"domains": ["astrology"]}}, "unknown domain astrology; valid: mathematics, science"),
     ({"constraints": {"data_residency": ["eu"]}}, "EU"),
     ({"constraints": {"maximum_cost_per_task": 0.1}}, "maximum_cost_per_task"),
     ({"preferences": {"quality": "high"}}, "quality"),
@@ -103,7 +104,7 @@ def test_anything_not_understood_is_refused_by_name(client, db_session, body, na
 
 def test_the_capability_list_names_its_evidence(client):
     out = client.get("/v1/capabilities").json()
-    assert out["capability_list_version"] == "1" and out["domains"] == []
+    assert out["capability_list_version"] == "2" and "law" in [d["id"] for d in out["domains"]]
     by_id = {c["id"]: c for c in out["capabilities"]}
     assert by_id["tool_calling"]["kind"] == "required" and by_id["tool_calling"]["origin"] == "provider_declared"
     assert by_id["code_editing"]["kind"] == "graded" and by_id["code_editing"]["origin"] == "modellattice_measured"
@@ -150,8 +151,14 @@ def test_modalities_context_and_cost_per_task_are_hard_limits(client, db_session
         workload={"avg_input_tokens": 100_000, "avg_output_tokens": 1_000},
     )
     assert _ids(out) == [str(reader.id)]
-    assert cands[str(reader.id)]["cost"] == {"per_task_usd": 0.102, "per_1k_tasks_usd": 102.0, "pricing_age_hours": 0.0}
-    assert out["cost_assumptions"] == {"avg_input_tokens": 100_000, "avg_output_tokens": 1_000}
+    assert cands[str(reader.id)]["cost"] == {
+        "per_task_usd": 0.102, "per_1k_tasks_usd": 102.0, "pricing_age_hours": 0.0,
+        "breakdown": {"input": 100.0, "output": 2.0}, "long_context_tier": None,
+    }
+    # Image and file inputs aren't costed, so being under the ceiling isn't proven.
+    assert cands[str(reader.id)]["unverified_constraints"] == ["max_cost_per_task_usd"]
+    assert any("cost leaves out image input, file input" in w for w in cands[str(reader.id)]["why"])
+    assert out["cost_assumptions"] == {**Workload().model_dump(), "avg_input_tokens": 100_000, "avg_output_tokens": 1_000}
     assert out["excluded_by_reason"] == {"input_modalities": 1, "cost": 1}
 
 
@@ -324,8 +331,8 @@ def test_mcp_select_models_matches_rest(mcp_session, db_session):
     out = select_models(capabilities=["information_extraction"], avg_input_tokens=2000)
     assert out["candidates"][0]["offering"]["id"] == str(a.id)
     assert out["cost_assumptions"]["avg_input_tokens"] == 2000
-    assert list_capabilities()["capability_list_version"] == "1"
-    for bad in ({"capabilities": ["vision"]}, {"domains": ["law"]}, {"data_residency": ["eu"]}, {"quality_weight": 0, "cost_weight": 0}):
+    assert list_capabilities()["capability_list_version"] == "2"
+    for bad in ({"capabilities": ["vision"]}, {"domains": ["astrology"]}, {"data_residency": ["eu"]}, {"quality_weight": 0, "cost_weight": 0}):
         assert list(select_models(**bad)) == ["error"], bad
 
 
