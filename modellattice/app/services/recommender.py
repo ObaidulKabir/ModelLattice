@@ -14,28 +14,39 @@ Decision logic, in order, matching v0.1 Section 8.2:
 4. Order the result by the requested policy.
 5. Return an explainable recommendation: reasons, evidence, freshness.
 """
+import collections
 import dataclasses
 import datetime as dt
+import math
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.connection_registry import REGIONAL_SERVICES, connection_for
-from app.models.catalog import Offering
+from app.models.catalog import Deployment, Offering
 from app.models.measurement import Measurement
-from app.models.types import MeasurementStatus, OfferingLifecycle, SubjectType
+from app.models.types import (
+    MeasurementStatus,
+    OfferingLifecycle,
+    PriceType,
+    SubjectType,
+)
 from app.schemas.recommend import Constraints, Workload
-from app.services.cost import estimate_cost_per_1k_tasks
+from app.services.cost import (
+    cost_from_prices,
+    endpoint_prices,
+    get_current_prices,
+)
 from app.services.ranking import (
     COST_KEY,
     DimensionScore,
     DimensionWeight,
+    numeric_value,
     rank_offerings,
     rank_sort_key,
 )
 from app.services.ranking import latest_measurement as _latest_measurement
-from app.services.ranking import numeric_value
 from app.services.variants import is_batch_variant, is_free_offering
 
 INELIGIBLE_LIFECYCLES = {OfferingLifecycle.DEPRECATED.value, OfferingLifecycle.RETIRED.value}
@@ -55,6 +66,7 @@ class QualityFields:
     eval_age_days: float | None = None
     eval_stale: bool | None = None
     measurement_id: uuid.UUID | None = None
+    evidence_id: uuid.UUID | None = None
 
 
 def quality_fields(quality_m: Measurement | None, now: dt.datetime | None = None) -> QualityFields:
@@ -71,6 +83,7 @@ def quality_fields(quality_m: Measurement | None, now: dt.datetime | None = None
         maturity=quality_m.maturity,
         sample_size=quality_m.sample_size,
         measurement_id=quality_m.id,
+        evidence_id=quality_m.evidence_id,
     )
     if quality_m.observed_at:
         observed = quality_m.observed_at
@@ -84,7 +97,9 @@ def quality_fields(quality_m: Measurement | None, now: dt.datetime | None = None
 
 @dataclasses.dataclass
 class SameModelEvaluation:
-    """The best-evidenced score of the same model on another offering."""
+    """The best-evidenced score of the same model on another offering.
+    Quality belongs to the model, so an offering that wasn't evaluated
+    itself is ranked on this, and says where it was measured."""
 
     offering_id: uuid.UUID
     provider_name: str
@@ -144,8 +159,34 @@ class Candidate:
     eval_stale: bool | None = None
     is_free_variant: bool = False
     unverified: list[str] = dataclasses.field(default_factory=list)  # limits with no evidence to check them against
-    same_model: SameModelEvaluation | None = None  # only when quality_score is None
+    same_model: SameModelEvaluation | None = None  # set when the quality comes from another offering of the model
     connection: dict | None = None
+    quality_scope: str | None = None  # "this_offering" | "same_model" | None (not evaluated)
+    endpoints: list["EndpointOption"] = dataclasses.field(default_factory=list)
+    pricing_evidence_id: uuid.UUID | None = None
+    quality_evidence_id: uuid.UUID | None = None
+
+
+def resolve_quality(
+    own_rows: list[Measurement], model_id: uuid.UUID, task_profile: str | None,
+    evaluated_models: dict[uuid.UUID, SameModelEvaluation],
+) -> tuple[QualityFields, str | None, SameModelEvaluation | None]:
+    """(quality, scope, same-model evaluation used). The offering's own
+    evaluation if it has one, else the same model's best one elsewhere."""
+    own = quality_fields(_latest_measurement(own_rows, "task_quality_score", task_profile))
+    if own.score is not None:
+        return own, "this_offering", None
+    same = evaluated_models.get(model_id)
+    if same is not None:
+        return same.quality, "same_model", same
+    return own, None, None
+
+
+def same_model_note(same: SameModelEvaluation) -> str:
+    return (
+        f"quality measured on the same model through {same.provider_name} ({same.quality.sample_size} tasks), "
+        "not through this offering: a host can serve a model differently (e.g. quantized)"
+    )
 
 
 @dataclasses.dataclass
@@ -166,13 +207,15 @@ class RecommendResult:
 def _check_hard_constraints(
     offering: Offering, constraints: Constraints, workload: Workload | None,
     cost_per_1k: float | None, p95_latency_ms: float | None, context_tokens: float | None,
+    features: dict | None = None,
 ) -> tuple[str | None, list[str]]:
     """Returns (exclusion reason or None, limits that could not be checked).
+    `features` overrides the offering's own, to check one endpoint.
 
     Missing evidence is "unknown", not a failure (v0.1 Section 5.1), so it
     doesn't exclude - but the caller must be told, or a limit nothing was
     checked against reads as a limit that was met."""
-    features = offering.api_features or {}
+    features = offering.api_features or {} if features is None else features
     unverified: list[str] = []
 
     if offering.lifecycle in INELIGIBLE_LIFECYCLES:
@@ -295,9 +338,31 @@ def _policy_sort_key(policy: str):
 
 
 @dataclasses.dataclass
+class EndpointOption:
+    """One endpoint of an offering that meets every hard constraint."""
+
+    deployment: Deployment
+    cost_per_1k: float | None
+    pricing_age_hours: float | None
+    context_tokens: float | None
+    unverified: list[str]
+    pricing_evidence_id: uuid.UUID | None = None
+
+    def as_dict(self) -> dict:
+        d = self.deployment
+        return {
+            "route": d.route, "host": d.host_name, "quantization": d.quantization, "service_tier": d.service_tier,
+            "context_tokens": self.context_tokens, "max_output_tokens": d.max_output_tokens,
+            "per_1k_tasks_usd": self.cost_per_1k, "pricing_age_hours": self.pricing_age_hours,
+            "unverified_constraints": self.unverified,
+        }
+
+
+@dataclasses.dataclass
 class Screened:
     """An offering that passed every hard constraint, with the facts the
-    check used."""
+    check used. With endpoint data, cost, context and unverified limits are
+    those of the best endpoint (`endpoints[0]`)."""
 
     offering: Offering
     provider_name: str
@@ -309,6 +374,54 @@ class Screened:
     context_tokens: float | None
     unverified: list[str]
     free: bool
+    model_measurements: list[Measurement] = dataclasses.field(default_factory=list)  # rows about the model itself
+    endpoints: list[EndpointOption] = dataclasses.field(default_factory=list)  # best first; empty = no endpoint data
+    pricing_evidence_id: uuid.UUID | None = None
+
+    @property
+    def routes(self) -> list[str]:
+        return [e.deployment.route for e in self.endpoints]
+
+
+def routable_endpoints(offering: Offering) -> list[Deployment]:
+    """The endpoints a request may be routed to: listed now, with the
+    normal status (OpenRouter doesn't document the others), in the standard
+    service tier when the listing has any (flex is processed at lower
+    priority; priority costs more)."""
+    endpoints = [d for d in offering.deployments if d.is_endpoint and d.retired_at is None and d.status in (0, None)]
+    standard = [d for d in endpoints if d.service_tier is None]
+    return standard or endpoints
+
+
+def _endpoint_reason_label(reason: str) -> str:
+    for prefix, label in (
+        ("missing required feature: ", "without "), ("required feature not confirmed for this offering: ", "unconfirmed "),
+        ("context window", "too small a context window"), ("cost ", "over the cost ceiling"),
+    ):
+        if reason.startswith(prefix):
+            return label + reason[len(prefix):] if label.endswith(" ") else label
+    return reason
+
+
+def _endpoint_exclusion(reasons: list[str]) -> str:
+    """One reason for an offering none of whose endpoints qualifies."""
+    if len(set(reasons)) == 1:
+        return reasons[0]
+    counts = collections.Counter(_endpoint_reason_label(r) for r in reasons)
+    return f"no endpoint meets the request: of its {len(reasons)} endpoints, " + ", ".join(
+        f"{n} {label}" for label, n in counts.most_common()
+    )
+
+
+def _no_available_endpoint(endpoints: list[Deployment]) -> str:
+    """For an offering whose endpoints are on file but none can take
+    requests: all no longer listed, or listed with a status other than the
+    normal one."""
+    retired = sum(d.retired_at is not None for d in endpoints)
+    abnormal = collections.Counter(d.status for d in endpoints if d.retired_at is None)
+    parts = [f"{retired} no longer listed"] if retired else []
+    parts += [f"{n} with status {status} (not the normal 0)" for status, n in sorted(abnormal.items())]
+    return f"no endpoint available: of its {len(endpoints)} endpoints, " + ", ".join(parts)
 
 
 def screen_offerings(
@@ -337,8 +450,14 @@ def screen_offerings(
         .all()
     )
     measurements_by_offering: dict[uuid.UUID, list[Measurement]] = {}
-    for m in db.execute(select(Measurement).where(Measurement.subject_type == SubjectType.OFFERING.value)).scalars():
-        measurements_by_offering.setdefault(m.subject_id, []).append(m)
+    measurements_by_model: dict[uuid.UUID, list[Measurement]] = {}
+    for m in db.execute(
+        select(Measurement).where(Measurement.subject_type.in_([SubjectType.OFFERING.value, SubjectType.MODEL.value]))
+    ).scalars():
+        target = measurements_by_offering if m.subject_type == SubjectType.OFFERING.value else measurements_by_model
+        target.setdefault(m.subject_id, []).append(m)
+    routable = {o.id: routable_endpoints(o) for o in offerings}
+    prices_by_endpoint = endpoint_prices(db, [d.id for ds in routable.values() for d in ds])
 
     screened: list[Screened] = []
     excluded: list[Exclusion] = []
@@ -347,16 +466,49 @@ def screen_offerings(
             continue
         provider_name = offering.provider.name
         model_name = offering.model.canonical_name
-        cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id, *tokens)
+        own_prices = get_current_prices(db, offering.id)
+        cost_per_1k, pricing_age_hours = cost_from_prices(own_prices, *tokens)
+        pricing_evidence_id = _price_evidence(own_prices)
 
         o_measurements = measurements_by_offering.get(offering.id, [])
         p95_latency_ms = numeric_value(_latest_measurement(o_measurements, "p95_latency_ms", task_profile))
         context_m = _latest_measurement(o_measurements, "max_context_tokens", None)
         context_tokens = numeric_value(context_m) if context_m else (offering.limits or {}).get("max_context_tokens")
 
-        reason, unverified = _check_hard_constraints(
-            offering, constraints, workload, cost_per_1k, p95_latency_ms, context_tokens
-        )
+        options: list[EndpointOption] = []
+        if routable[offering.id]:
+            # Each endpoint is checked on its own price, context and features;
+            # the offering qualifies through the ones that pass.
+            reasons = []
+            for d in routable[offering.id]:
+                ep_prices = prices_by_endpoint.get(d.id, {})
+                ep_cost, ep_age = cost_from_prices(ep_prices, *tokens)
+                ep_context = d.context_tokens or context_tokens
+                ep_reason, ep_unverified = _check_hard_constraints(
+                    offering, constraints, workload, ep_cost, p95_latency_ms, ep_context,
+                    features={**(offering.api_features or {}), **(d.features or {})},
+                )
+                if ep_reason:
+                    reasons.append(ep_reason)
+                else:
+                    options.append(EndpointOption(d, ep_cost, ep_age, ep_context, ep_unverified, _price_evidence(ep_prices)))
+            options.sort(key=lambda e: (len(e.unverified), e.cost_per_1k if e.cost_per_1k is not None else math.inf, e.deployment.route))
+            if options:
+                best = options[0]
+                reason, unverified = None, best.unverified
+                cost_per_1k, pricing_age_hours, context_tokens = best.cost_per_1k, best.pricing_age_hours, best.context_tokens
+                pricing_evidence_id = best.pricing_evidence_id
+            else:
+                reason, unverified = _endpoint_exclusion(reasons), []
+        else:
+            reason, unverified = _check_hard_constraints(
+                offering, constraints, workload, cost_per_1k, p95_latency_ms, context_tokens
+            )
+            listed = [d for d in offering.deployments if d.is_endpoint]
+            if listed and reason is None:
+                # Its endpoints are known and none can take a request now:
+                # the listing's own price would describe nothing callable.
+                reason, unverified = _no_available_endpoint(listed), []
         free = is_free_offering(offering, cost_per_1k)
         if reason is None and not include_free_variants and free:
             reason = "free variant: priced at $0 (usually rate-limited), which skews cost ranking (set include_free_variants=true to include)"
@@ -366,8 +518,26 @@ def screen_offerings(
         screened.append(Screened(
             offering, provider_name, model_name, cost_per_1k, pricing_age_hours, o_measurements,
             p95_latency_ms, context_tokens, unverified, free,
+            model_measurements=measurements_by_model.get(offering.model_id, []), endpoints=options,
+            pricing_evidence_id=pricing_evidence_id,
         ))
     return screened, excluded
+
+
+def _price_evidence(prices: dict) -> uuid.UUID | None:
+    row = prices.get(PriceType.INPUT_TOKEN.value) or prices.get(PriceType.OUTPUT_TOKEN.value)
+    return row.source_evidence_id if row else None
+
+
+def endpoint_note(endpoints: list[EndpointOption]) -> str:
+    best = endpoints[0].deployment
+    note = (
+        f"served by endpoint {best.route} ({best.host_name}, quantization {best.quantization or 'not published'}); "
+        "cost, context and features are that endpoint's"
+    )
+    if len(endpoints) > 1:
+        note += f"; {len(endpoints) - 1} more endpoint(s) also qualify"
+    return note + ". `connection.request_options` keeps the request on these endpoints"
 
 
 def build_recommendation(
@@ -394,7 +564,7 @@ def build_recommendation(
         cost_per_1k, pricing_age_hours, unverified, free = s.cost_per_1k, s.pricing_age_hours, s.unverified, s.free
         o_measurements = s.measurements
 
-        q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
+        q, scope, same_model = resolve_quality(o_measurements, offering.model_id, task_profile, evaluated_models)
         evidence: list[str] = []
         if unverified:
             why = [f"NOT checked, no evidence on file: {', '.join(unverified)}", "meets every other hard constraint in this request"]
@@ -406,7 +576,10 @@ def build_recommendation(
             regions = sorted({d.region for d in offering.deployments if d.region and d.data_residency in constraints.data_residency})
             why.append(_residency_note(offering, regions))
 
-        same_model = evaluated_models.get(offering.model_id) if q.score is None else None
+        if s.endpoints:
+            why.append(endpoint_note(s.endpoints))
+        if same_model is not None:
+            why.append(same_model_note(same_model))
         if q.measurement_id is not None:
             evidence.append(f"measurement:{q.measurement_id}")
             if q.maturity != "S3":
@@ -418,11 +591,6 @@ def build_recommendation(
                 why.append(f"quality evaluation is {q.eval_age_days} days old (stale: older than {STALE_EVAL_DAYS} days)")
         else:
             why.append("no platform evaluation on file yet for this task profile (quality: not evaluated)")
-        if same_model is not None:
-            why.append(
-                f"the same model scored {same_model.quality.score:.2f} on {same_model.quality.sample_size} tasks "
-                f"through {same_model.provider_name}; not used in this ranking"
-            )
 
         if cost_per_1k is not None:
             evidence.append(f"pricing:{offering.id}")
@@ -447,7 +615,11 @@ def build_recommendation(
                 why=why,
                 unverified=unverified,
                 same_model=same_model,
-                connection=connection_for(provider_name, offering.provider_model_name, regions),
+                connection=connection_for(provider_name, offering.provider_model_name, regions, s.routes),
+                quality_scope=scope,
+                endpoints=s.endpoints,
+                pricing_evidence_id=s.pricing_evidence_id,
+                quality_evidence_id=q.evidence_id,
             )
         )
 
@@ -543,9 +715,10 @@ def evaluate_offerings(
     evaluated_models = same_model_evaluations(db, task_profile)
     out = []
     for offering in offerings:
-        cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id)
+        own_prices = get_current_prices(db, offering.id)
+        cost_per_1k, pricing_age_hours = cost_from_prices(own_prices, 500, 300)
         o_measurements = by_offering.get(offering.id, [])
-        q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
+        q, scope, same_model = resolve_quality(o_measurements, offering.model_id, task_profile, evaluated_models)
         evidence: list[str] = []
         if q.measurement_id is not None:
             evidence.append(f"measurement:{q.measurement_id}")
@@ -567,9 +740,12 @@ def evaluate_offerings(
                 eval_stale=q.eval_stale,
                 is_free_variant=is_free_offering(offering, cost_per_1k),
                 evidence=evidence,
-                why=[],
-                same_model=evaluated_models.get(offering.model_id) if q.score is None else None,
+                why=[same_model_note(same_model)] if same_model else [],
+                same_model=same_model,
                 connection=connection_for(offering.provider.name, offering.provider_model_name),
+                quality_scope=scope,
+                pricing_evidence_id=_price_evidence(own_prices),
+                quality_evidence_id=q.evidence_id,
             )
         )
     return out

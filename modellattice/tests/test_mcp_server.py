@@ -93,7 +93,7 @@ def test_recommend_model_capability_weighted_ranks_and_includes_connection(mcp_d
     o = _offering(mcp_db, "OpenAI", "gpt-test")
     mcp_db.add(
         Measurement(
-            subject_type=SubjectType.OFFERING.value, subject_id=o.id, attribute_key="intelligence_index",
+            subject_type=SubjectType.MODEL.value, subject_id=o.model_id, attribute_key="intelligence_index",
             value={"raw": 50}, status=MeasurementStatus.SUPPORTED.value, context={}, observed_at=dt.datetime.now(dt.timezone.utc),
         )
     )

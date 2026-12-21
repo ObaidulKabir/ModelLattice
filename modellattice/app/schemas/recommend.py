@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.schemas.evidence import EndpointOut, SourceOut
+
 # Yes/no features that a connector actually records in Offering.api_features.
 Feature = Literal["tool_calling", "json_schema_output"]
 InputModality = Literal["text", "image", "audio", "video", "file"]
@@ -89,8 +91,10 @@ class Freshness(BaseModel):
 
 
 class SameModelEvaluation(BaseModel):
-    """The same model's score on ANOTHER offering. Shown, never ranked on:
-    a different host can serve the model differently (e.g. quantized)."""
+    """The same model's evaluation through ANOTHER offering. Quality belongs
+    to the model, so an offering not evaluated itself is ranked on this,
+    with `scope: "same_model"`. A host can still serve a model differently
+    (e.g. quantized)."""
 
     offering_id: uuid.UUID
     provider_name: str
@@ -109,7 +113,9 @@ class QualityEstimate(BaseModel):
     maturity: str | None = None
     sample_size: int | None = None  # scored tasks behind the estimate - read ci/maturity with this
     status: str = "not_evaluated"  # "evaluated" | "not_evaluated" - never a zero score for missing evidence
-    same_model_evaluation: SameModelEvaluation | None = None  # only when this offering itself is not evaluated
+    same_model_evaluation: SameModelEvaluation | None = None  # where the score was measured, when not on this offering
+    scope: str | None = None  # "this_offering" | "same_model" | null (not evaluated)
+    source: SourceOut | None = None
 
 
 class DimensionScoreOut(BaseModel):
@@ -118,6 +124,8 @@ class DimensionScoreOut(BaseModel):
     normalized_score: float | None = None  # null = unknown (never 0)
     status: str = "unknown"  # "supported" | "unknown" (no evidence, or withdrawn by its source) | "conflicting" (sources disagree)
     last_verified_at: dt.datetime | None = None  # when a source last confirmed the value
+    scope: str | None = None  # "model" | "this_offering" | "same_model" | null
+    source: SourceOut | None = None
 
 
 class ConnectionOut(BaseModel):
@@ -134,6 +142,11 @@ class ConnectionOut(BaseModel):
     # Only for a data_residency request: the address for each matching region.
     # `api_base_url` is the first of them.
     region_base_urls: dict[str, str] | None = None
+    # Add these to the request body to be served only by the endpoints that
+    # were checked (e.g. OpenRouter's {"provider": {"order": [...],
+    # "allow_fallbacks": false}}). Without them the host may route to an
+    # endpoint with another price, quantization or feature set.
+    request_options: dict | None = None
 
 
 class Recommendation(BaseModel):
@@ -153,6 +166,11 @@ class Recommendation(BaseModel):
     coverage: float | None = None  # share of requested dimension weight with evidence (capability_weighted only)
     connection: ConnectionOut | None = None
     is_free_variant: bool = False
+    pricing_source: SourceOut | None = None
+    endpoints: list[EndpointOut] = Field(
+        default_factory=list,
+        description="the offering's endpoints that meet the request, best first; cost is the first one's. Empty when no endpoint data is on file",
+    )
 
 
 class Exclusion(BaseModel):

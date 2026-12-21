@@ -53,8 +53,10 @@ def _evidence(db, type_="platform_eval", uri="eval_run:test", method=None):
 def _measure(db, offering, key, value, *, profile=None, status=MeasurementStatus.SUPPORTED.value, at=NOW, evidence=None, **kw):
     if db.get(AttributeDefinition, key) is None:
         db.add(AttributeDefinition(key=key, dimension="D00", label=key, value_type="number"))
+    on_model = key in ("intelligence_index", "coding_index", "agentic_index")  # third-party scores belong to the model
     db.add(Measurement(
-        subject_type=SubjectType.OFFERING.value, subject_id=offering.id, attribute_key=key,
+        subject_type=(SubjectType.MODEL if on_model else SubjectType.OFFERING).value,
+        subject_id=offering.model_id if on_model else offering.id, attribute_key=key,
         value=value if isinstance(value, dict) else {"raw": value}, status=status, observed_at=at,
         context={"task_profile": profile} if profile else {}, evidence_id=evidence.id if evidence else None, **kw,
     ))
@@ -240,8 +242,12 @@ def test_evidence_carries_origin_source_and_freshness(client, db_session):
 
     ev = {oid: c["capabilities"][0] for oid, c in cands.items()}
     assert ev[str(fresh.id)]["origin"] == "third_party_measured" and ev[str(fresh.id)]["freshness"] == "current"
-    assert ev[str(fresh.id)]["source"] == {"type": "third_party", "uri": "https://openrouter.ai/api/v1/models",
-                                          "method": "OpenRouter catalog: bundled Artificial Analysis data"}
+    source = ev[str(fresh.id)]["source"]
+    assert {k: source[k] for k in ("type", "origin", "uri", "method", "id")} == {
+        "type": "third_party", "origin": "third_party_measured", "uri": "https://openrouter.ai/api/v1/models",
+        "method": "OpenRouter catalog: bundled Artificial Analysis data", "id": str(aa.id),
+    }
+    assert ev[str(fresh.id)]["scope"] == "model"  # a score of the model, shared by every offering of it
     assert ev[str(stale.id)]["freshness"] == "outdated"
     assert any("evidence is outdated" in w for w in cands[str(stale.id)]["why"])
     assert ev[str(disputed.id)]["status"] == "conflicting" and ev[str(disputed.id)]["ranked_on"] is None
@@ -256,15 +262,20 @@ def test_an_old_evaluation_is_outdated(client, db_session):
     assert cands[str(o.id)]["capabilities"][0]["origin"] == "modellattice_measured"
 
 
-def test_same_model_evaluation_is_shown_not_ranked(client, db_session):
+def test_quality_follows_the_model_and_says_where_it_was_measured(client, db_session):
     direct = _offering(db_session, "acme-one", provider="Acme")
     resold = _offering(db_session, "acme/one", provider="OpenRouter", model=direct.model)
+    unknown = _offering(db_session, "other-model", provider="Acme")
     _scored(db_session, resold, 0.9, 40)
-    _, cands = _select(client, requirements={"capabilities": ["information_extraction"]})
+    out, cands = _select(client, requirements={"capabilities": ["information_extraction"]}, preferences={"quality": 1, "cost": 0})
     ev = cands[str(direct.id)]["capabilities"][0]
-    assert ev["status"] == "not_evaluated" and ev["ranked_on"] is None
+    assert ev["status"] == "supported" and ev["scope"] == "same_model" and ev["value"] == 0.9
+    assert ev["ranked_on"] == pytest.approx(wilson_interval(0.9, 40)[0])
     assert ev["same_model_evaluation"]["provider_name"] == "OpenRouter"
-    assert any("through OpenRouter (not used in ranking)" in w for w in cands[str(direct.id)]["why"])
+    assert ev["source"]["type"] == "platform_eval" and ev["origin"] == "modellattice_measured"
+    assert any("measured on the same model through OpenRouter" in w for w in cands[str(direct.id)]["why"])
+    assert cands[str(resold.id)]["capabilities"][0]["scope"] == "this_offering"
+    assert _ids(out)[-1] == str(unknown.id)
 
 
 def test_require_capability_evidence_excludes_the_unevaluated(client, db_session):

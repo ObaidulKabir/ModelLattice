@@ -5,6 +5,9 @@ with the evidence, cost, trade-offs and connection for each choice.
 
 - **REST:** `POST /v1/select`, and `GET /v1/capabilities` for the capability list
 - **MCP:** `select_models` and `list_capabilities`
+- **Lookups:** `GET /v1/models/{id}`, `GET /v1/offerings/{id}` and
+  `GET /v1/evidence/{id}` (MCP `get_model`, `get_offering`, `get_evidence`), to
+  follow any fact back to its source
 - **Code:** `app/schemas/select.py` (contract), `app/capabilities.py` (capability list),
   `app/services/selector.py` (engine), `tests/test_select.py`
 
@@ -25,6 +28,9 @@ with the evidence, cost, trade-offs and connection for each choice.
    weights, and the trade-off (Pareto) front is returned with them.
 5. **The capability list only holds what can be evidenced.** Asking for a
    capability must never just return "unknown" for every model.
+6. **Quality belongs to the model; price, limits and availability to the
+   offering.** The agent chooses a model and a way to reach it, and each
+   piece of evidence says which of the two it describes (`scope`).
 
 ## Request
 
@@ -98,8 +104,29 @@ Every piece of evidence has one of four origins:
    - excluded providers;
    - not deprecated, retired or batch-only, and not a free variant unless
      asked for.
-3. **Gather evidence** for each candidate and capability.
-4. **Cost** each candidate for the stated task size.
+
+   **Endpoints.** One offering can be served by several companies, each
+   with its own price, limits, quantization and features (an OpenRouter
+   listing's endpoints). When ModelLattice has read them, each endpoint is
+   checked on its own and the offering qualifies through the endpoints that
+   pass. Only endpoints still listed, with the normal status, are used; when
+   a listing has standard-tier endpoints, the flex and priority tiers are left
+   out. An offering whose endpoints all fail is excluded with
+   `no endpoint meets the request` and a count per reason.
+3. **Gather evidence** for each candidate and capability:
+   - a third-party score (for example an Artificial Analysis index) is a
+     fact about the model and applies to every offering of it
+     (`scope: model`);
+   - a ModelLattice evaluation belongs to the offering it was run through
+     (`scope: this_offering`). An offering not evaluated itself uses the
+     same model's best evaluation of the same version through another
+     offering, and is ranked on it (`scope: same_model`). The answer names
+     that offering in `same_model_evaluation` and says in `why` that a host
+     can serve a model differently. An offering's own evaluation always
+     wins over another's.
+4. **Cost** each candidate for the stated task size. With endpoints, this
+   is the cheapest qualifying endpoint's price, and its context window and
+   features are the ones checked.
 5. **Rank.** The objectives are the graded capabilities (they share the
    quality weight equally), cost and latency. Each is normalized from 0 to 1
    among the eligible candidates; cost and latency use a log scale. The
@@ -113,7 +140,11 @@ Every piece of evidence has one of four origins:
 6. **Explain and connect.** Each candidate gets reasons (`why`), its
    trade-off against the top choice when it is on the Pareto front, and a
    `connection`. With `data_residency` the connection is the regional
-   address, or none if there isn't one.
+   address, or none if there isn't one. With endpoints,
+   `connection.request_options` holds the extra request body that keeps the
+   call on the qualifying endpoints, cheapest first, with fallbacks to other
+   endpoints turned off (for OpenRouter, `provider.order` and
+   `allow_fallbacks: false`).
 7. **Log.** Every selection is stored with its inputs, answer and
    exclusions. Its `selection_id` works with
    `POST /v1/recommend/{id}/accept`.
@@ -144,14 +175,23 @@ Each candidate has:
   - `status`: `supported`, `not_evaluated`, `withdrawn` or `conflicting`;
   - `value`, the interval, and `ranked_on`;
   - sample size and maturity;
-  - the evaluation used, `origin` and `source` (type, uri, method);
+  - the evaluation used, `origin` and `source`;
+  - `scope`: `model`, `this_offering`, `same_model` or null (no evidence);
   - `observed_at`, `last_verified_at` and `freshness`;
-  - the same model's score on another provider, shown but never ranked on.
+  - `same_model_evaluation`: where it was measured, when `scope` is
+    `same_model`.
 - **Operations:** `cost` (per task and per 1,000 tasks, price age),
-  `p95_latency_ms` and `context_tokens`.
+  `pricing_source`, `p95_latency_ms` and `context_tokens`.
+- **Endpoints:** `endpoints[]`, the qualifying endpoints, cheapest first:
+  route, host, quantization, service tier, context, output limit, cost per
+  1,000 tasks, price age and unverified limits. Empty when ModelLattice has
+  no endpoint data for the offering.
 - **Explanation:** `unverified_constraints`, `is_free_variant` and `why`.
 - **Connection:** `connection`, to call the provider directly with your own
   key. ModelLattice never makes the call.
+
+A `source` is `{id, type, origin, uri, method, collected_at}`. `id` works
+with `GET /v1/evidence/{id}`.
 
 ### Freshness
 
@@ -171,15 +211,25 @@ Each candidate has:
 - **Version 2:** renaming or removing anything, or changing a default or a
   ranking rule.
 
+## Changes
+
+- **2026-12-21.** Quality attached to the model, per-provider endpoints, and
+  sources in every endpoint. New response fields: `scope`, `source.id`,
+  `source.origin`, `source.collected_at`, `pricing_source`, `endpoints[]` and
+  `connection.request_options`. One ranking rule changed inside version 1:
+  an offering with no evaluation of its own is now ranked on the same
+  model's evaluation through another offering, where before that score was
+  shown but not ranked on. The rule above says that needs version 2; it was
+  made in version 1 because version 1 had only just been published and no
+  client depended on the old rule. From here on the versioning rule holds.
+
 ## Not in version 1
 
 These come in the next steps of the plan:
 
-- quality attached to the model as well as the offering;
-- per-provider endpoints;
-- sources in the other endpoints;
 - domain evaluations;
 - more modalities;
-- connection health.
+- connection health (OpenRouter doesn't publish per-endpoint latency
+  publicly, so `endpoints[]` carries none yet).
 
 A managed gateway that makes the calls itself stays out of scope.

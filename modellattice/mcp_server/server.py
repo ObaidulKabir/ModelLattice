@@ -23,6 +23,8 @@ from app.models.feedback import FeedbackEvent
 from app.capabilities import capability_list
 from app.schemas.recommend import Feature, InputModality, OutputModality, PolicyName, RecommendRequest, Workload
 from app.schemas.select import SelectRequest
+from app.services.details import evidence_detail, model_detail, offering_detail
+from app.services.evidence import sources_by_id
 from app.services.selector import run_selection
 from app.services.cost import estimate_cost_per_1k_tasks
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
@@ -227,6 +229,13 @@ def recommend_model(
         db.add(log)
         db.commit()
         db.refresh(log)
+        sources = sources_by_id(db, [
+            evidence_id for c in result.candidates
+            for evidence_id in (c.quality_evidence_id, c.pricing_evidence_id, *(s.evidence_id for s in c.capability_scores))
+        ])
+
+        def _source(evidence_id):
+            return sources[evidence_id].model_dump(mode="json") if evidence_id in sources else None
 
         return {
             "recommendation_id": str(log.id),
@@ -245,6 +254,8 @@ def recommend_model(
                     "maturity": c.quality_maturity,
                     "quality_status": "evaluated" if c.quality_score is not None else "not_evaluated",
                     "same_model_evaluation": _plain(c.same_model.as_dict()) if c.same_model else None,
+                    "quality_scope": c.quality_scope,
+                    "quality_source": _source(c.quality_evidence_id),
                     "eval_age_days": c.eval_age_days,
                     "eval_stale": c.eval_stale,
                     "is_free_variant": c.is_free_variant,
@@ -252,7 +263,12 @@ def recommend_model(
                     "unverified_constraints": c.unverified,
                     "evidence": c.evidence,
                     "connection": c.connection,
-                    "capability_scores": [_plain(dataclasses.asdict(s)) for s in c.capability_scores],
+                    "pricing_source": _source(c.pricing_evidence_id),
+                    "endpoints": [_plain(e.as_dict()) for e in c.endpoints],
+                    "capability_scores": [
+                        {**_plain({k: v for k, v in dataclasses.asdict(s).items() if k != "evidence_id"}), "source": _source(s.evidence_id)}
+                        for s in c.capability_scores
+                    ],
                     "coverage": c.coverage,
                 }
                 for i, c in enumerate(result.candidates, start=1)
@@ -310,6 +326,7 @@ def compare_models(
                 "eval_stale": c.eval_stale,
                 "is_free_variant": c.is_free_variant,
                 "same_model_evaluation": _plain(c.same_model.as_dict()) if c.same_model else None,
+                "quality_scope": c.quality_scope,
                 "evidence": c.evidence,
                 "connection": c.connection,
             }
@@ -451,6 +468,45 @@ def check_regression(
         }
     finally:
         db.close()
+
+
+def _lookup(fn, raw_id: str, what: str) -> dict:
+    try:
+        key = uuid.UUID(raw_id)
+    except ValueError:
+        return {"error": f"{what}_id is not a valid id: {raw_id!r}"}
+    db = SessionLocal()
+    try:
+        found = fn(db, key)
+        return found.model_dump(mode="json") if found is not None else {"error": f"{what} not found"}
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def get_model(model_id: str) -> dict:
+    """What is known about one model, whoever serves it (same as GET
+    /v1/models/{id}): facts about the model itself such as third-party
+    scores, ModelLattice evaluations with the offering each was measured
+    through, and its offerings. Every fact names its source."""
+    return _lookup(model_detail, model_id, "model")
+
+
+@mcp.tool()
+def get_offering(offering_id: str) -> dict:
+    """One offering (same as GET /v1/offerings/{id}): its prices, facts
+    measured on it, the companies (endpoints) serving it with their own
+    price, limits, quantization and features, and its connection. Every
+    fact names its source."""
+    return _lookup(offering_detail, offering_id, "offering")
+
+
+@mcp.tool()
+def get_evidence(evidence_id: str) -> dict:
+    """One source (same as GET /v1/evidence/{id}): its type, origin
+    (provider_declared, third_party_measured, modellattice_measured or
+    modellattice_inferred), where it was read and how."""
+    return _lookup(evidence_detail, evidence_id, "evidence")
 
 
 @mcp.tool()

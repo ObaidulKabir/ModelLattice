@@ -377,6 +377,17 @@ for the behavior this guarantees. For measurements, a run also:
   two sources disagree. Readers treat that as unknown until they agree. A
   source that hasn't repeated its value for 7 days no longer counts.
 
+The OpenRouter run also reads every listing's endpoints, except `:batch`
+listings (about 390 requests, 8 at a time; one to two minutes on
+2026-12-21). Each endpoint is a `deployment` row with a
+`route`, and its prices are `price_point` rows with a `deployment_id`; they
+follow the same history rules. An endpoint that stops being listed gets
+`retired_at` (kept, never deleted) and comes back if it is listed again. If
+a listing's endpoints can't be read, the ones on file are kept as they are
+(`endpoint_reads_failed` in the run summary). An offering whose endpoints
+are all retired or listed with a status other than the normal one is
+excluded ("no endpoint available"), not recommended on the listing's price.
+
 ### Running fully in Docker
 
 No Python/venv setup needed - the API and dashboard run in a container too:
@@ -1075,10 +1086,32 @@ Limits you can set in `constraints`: `max_cost_per_1k_tasks_usd`,
   100000, "avg_output_tokens": 500}`; the default is 500/300. The response
   repeats what was used in `cost_assumptions`. An offering whose context
   window can't hold the stated task is excluded.
-- **An evaluation of the same model on another host** is shown in
-  `quality.same_model_evaluation`. It is never ranked on, because hosts can
-  serve a model differently.
+- **Quality belongs to the model; price and limits to the offering.** A
+  third-party score (Artificial Analysis indexes) is stored once on the
+  model and applies to every offering of it. A ModelLattice evaluation is
+  stored on the offering it ran through; an offering not evaluated itself
+  is ranked on the same model's best evaluation through another offering.
+  `quality.scope` says which (`this_offering`, `same_model`, or `model`),
+  `quality.same_model_evaluation` names the offering it was measured on,
+  and `why` says that a host can serve a model differently (e.g.
+  quantized).
+- **One listing, several companies.** An OpenRouter listing is often served
+  by several companies (endpoints), each with its own price, context
+  window, quantization and features. The connector reads them
+  (`/api/v1/models/{id}/endpoints`, keyless) and each one is checked on its
+  own: a request that needs tool calling is costed on the cheapest endpoint
+  that has it, not the listing's headline price. `endpoints` lists the ones
+  that qualify, and `connection.request_options` is the request body that
+  keeps the call on them (`provider.order`, `allow_fallbacks: false`).
 - **Each capability score carries `status` and `last_verified_at`.**
+- **Every fact names its source:** `source` on quality and capability
+  scores, `pricing_source` on cost, each with an `id` for
+  `GET /v1/evidence/{id}`.
+
+To follow a fact back: `GET /v1/models/{id}` (scores about the model, its
+evaluations and where each was measured, its offerings),
+`GET /v1/offerings/{id}` (prices, facts, endpoints with their prices) and
+`GET /v1/evidence/{id}`. MCP: `get_model`, `get_offering`, `get_evidence`.
 
 Other endpoints: `GET /v1/models`, `GET /v1/offerings`, `GET /v1/compare`,
 `GET /v1/alternatives/{offering_id}`, `POST /v1/estimate-cost`,

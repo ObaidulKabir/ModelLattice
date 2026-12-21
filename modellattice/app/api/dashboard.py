@@ -172,7 +172,8 @@ def offering_detail(request: Request, offering_id: uuid.UUID, db: Session = Depe
     ).scalars().all()
 
     prices = db.execute(
-        select(PricePoint).where(PricePoint.offering_id == offering_id).order_by(PricePoint.effective_from.desc()).limit(20)
+        select(PricePoint).where(PricePoint.offering_id == offering_id, PricePoint.deployment_id.is_(None))
+        .order_by(PricePoint.effective_from.desc()).limit(20)
     ).scalars().all()
 
     measurements = db.execute(

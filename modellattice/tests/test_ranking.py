@@ -67,7 +67,7 @@ def _score(db, offerings, key, mode, **kw):
 def test_relative_score_depends_on_the_candidate_set(db_session):
     a, b, c = (_offering(db_session, n) for n in "abc")
     for o, v in ((a, 10), (b, 20), (c, 100)):
-        _measure(db_session, SubjectType.OFFERING.value, o.id, "intelligence_index", v)
+        _measure(db_session, SubjectType.MODEL.value, o.model_id, "intelligence_index", v)
     db_session.commit()
 
     pair = _score(db_session, [a, b], "intelligence_index", "relative")
@@ -79,7 +79,7 @@ def test_relative_score_depends_on_the_candidate_set(db_session):
 def test_absolute_score_is_stable_and_differs_from_relative(db_session):
     offs = [_offering(db_session, f"m{i}") for i in range(5)]
     for o, v in zip(offs, (10, 20, 30, 40, 50)):
-        _measure(db_session, SubjectType.OFFERING.value, o.id, "intelligence_index", v)
+        _measure(db_session, SubjectType.MODEL.value, o.model_id, "intelligence_index", v)
     db_session.commit()
 
     subset = [offs[1], offs[2]]  # 20 and 30
@@ -114,8 +114,8 @@ def test_model_level_dimension_is_shared_by_every_offering_of_the_model(db_sessi
 
 def test_missing_measurement_is_none_never_zero(db_session):
     has, lacks = _offering(db_session, "has"), _offering(db_session, "lacks")
-    _measure(db_session, SubjectType.OFFERING.value, has.id, "coding_index", 50)
-    _measure(db_session, SubjectType.OFFERING.value, lacks.id, "coding_index", 99, status=MeasurementStatus.UNKNOWN.value)
+    _measure(db_session, SubjectType.MODEL.value, has.model_id, "coding_index", 50)
+    _measure(db_session, SubjectType.MODEL.value, lacks.model_id, "coding_index", 99, status=MeasurementStatus.UNKNOWN.value)
     db_session.commit()
 
     values = collect_dimension_values(db_session, [has, lacks], "coding_index")
@@ -128,8 +128,8 @@ def test_missing_measurement_is_none_never_zero(db_session):
 
 def test_only_the_latest_row_per_subject_counts(db_session):
     o = _offering(db_session, "evolving")
-    _measure(db_session, SubjectType.OFFERING.value, o.id, "intelligence_index", 10, at=T0)
-    _measure(db_session, SubjectType.OFFERING.value, o.id, "intelligence_index", 60, at=T0 + dt.timedelta(days=1))
+    _measure(db_session, SubjectType.MODEL.value, o.model_id, "intelligence_index", 10, at=T0)
+    _measure(db_session, SubjectType.MODEL.value, o.model_id, "intelligence_index", 60, at=T0 + dt.timedelta(days=1))
     db_session.commit()
 
     assert collect_dimension_values(db_session, [o], "intelligence_index") == {o.id: 60.0}
@@ -141,7 +141,7 @@ def test_reference_population_dedupes_by_model_and_skips_deprecated(db_session):
     variant = _offering(db_session, "base:free", model=db_session.get(Model, model_offering.model_id))
     old = _offering(db_session, "old", lifecycle=OfferingLifecycle.DEPRECATED.value)
     for o in (model_offering, variant, old):
-        _measure(db_session, SubjectType.OFFERING.value, o.id, "intelligence_index", 40 if o is not old else 99)
+        _measure(db_session, SubjectType.MODEL.value, o.model_id, "intelligence_index", 40 if o is not old else 99)
     db_session.commit()
 
     assert reference_population(db_session, "intelligence_index") == [40.0]  # one per model, deprecated excluded
@@ -168,8 +168,8 @@ def test_full_coverage_outranks_a_sparse_high_scorer(db_session):
     full, sparse = _offering(db_session, "full"), _offering(db_session, "sparse")
     weights = [DimensionWeight("intelligence_index"), DimensionWeight("coding_index")]
     for key, v in (("intelligence_index", 50), ("coding_index", 50)):
-        _measure(db_session, SubjectType.OFFERING.value, full.id, key, v)
-    _measure(db_session, SubjectType.OFFERING.value, sparse.id, "intelligence_index", 90)  # only one dimension known
+        _measure(db_session, SubjectType.MODEL.value, full.model_id, key, v)
+    _measure(db_session, SubjectType.MODEL.value, sparse.model_id, "intelligence_index", 90)  # only one dimension known
     db_session.commit()
 
     ranked = rank_offerings(db_session, [full, sparse], weights, "relative")

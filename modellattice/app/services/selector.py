@@ -24,6 +24,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.attribute_registry import RANKABLE_DIMENSIONS
 from app.capabilities import (
     CAPABILITY_BY_ID,
     CAPABILITY_LIST_VERSION,
@@ -34,8 +35,8 @@ from app.capabilities import (
 from app.connection_registry import connection_for
 from app.connectors.base import SOURCE_CURRENT_DAYS
 from app.models.decision import RecommendationLog
-from app.models.measurement import EvidenceSource, Measurement
-from app.models.types import MeasurementStatus
+from app.models.measurement import Measurement
+from app.models.types import MeasurementStatus, SubjectType
 from app.schemas.recommend import Constraints
 from app.schemas.select import (
     CapabilityEvidence,
@@ -48,15 +49,17 @@ from app.schemas.select import (
     SelectCandidate,
     SelectRequest,
     SelectResponse,
-    SourceOut,
 )
 from app.schemas.select import Exclusion as ExclusionOut
+from app.schemas.evidence import EndpointOut
+from app.services.evidence import sources_by_id
 from app.services.ranking import latest_measurement
 from app.services.recommender import (
     STALE_EVAL_DAYS,
     Exclusion,
     Screened,
     _residency_note,
+    endpoint_note,
     same_model_evaluations,
     screen_offerings,
 )
@@ -68,7 +71,8 @@ QUALITY_KEY = "task_quality_score"
 _REASON_GROUPS = (
     "lifecycle", "batch-only listing", "provider explicitly excluded", "residency", "no_training_on_inputs",
     "required feature not confirmed", "missing required feature", "input_modalities", "output_modalities",
-    "context window", "cost", "p95 latency", "free variant", "no usable evidence",
+    "context window", "cost", "p95 latency", "free variant", "no usable evidence", "no endpoint meets the request",
+    "no endpoint available",
 )
 
 
@@ -207,6 +211,16 @@ def _fmt(v: float | None) -> str:
     return "?" if v is None else f"{v:.2f}"
 
 
+def _on_model(cap: Capability) -> bool:
+    dim = RANKABLE_DIMENSIONS.get(cap.attribute_key) if cap.attribute_key else None
+    return dim is not None and dim.subject_type == SubjectType.MODEL.value
+
+
+def _usable(row: Measurement | None) -> bool:
+    raw = (row.value or {}).get("raw") if row is not None else None
+    return row is not None and row.status == MeasurementStatus.SUPPORTED.value and isinstance(raw, (int, float))
+
+
 def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = None) -> dict:
     now = now or dt.datetime.now(dt.timezone.utc)
     requested = [CAPABILITY_BY_ID[c] for c in req.requirements.capabilities]
@@ -214,6 +228,8 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
     graded = [c for c in requested if c.kind == "graded"]
     versions = _profile_versions(db, graded)
     siblings = {key: same_model_evaluations(db, profile) for key, (profile, _) in versions.items()}
+    sibling_ids = [e.quality.measurement_id for by_model in siblings.values() for e in by_model.values()]
+    sibling_rows = {m.id: m for m in db.execute(select(Measurement).where(Measurement.id.in_(sibling_ids))).scalars()} if sibling_ids else {}
 
     screened, excluded = screen_offerings(db, _constraints(req, required), req.workload, req.include_free_variants)
 
@@ -234,15 +250,26 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 )))
                 continue
             profile = versions[cap.task_profile][0] if cap.task_profile else None
-            row = _exact_profile_row(s.measurements, profile) if profile else latest_measurement(s.measurements, cap.attribute_key, None)
+            if profile:
+                row = _exact_profile_row(s.measurements, profile)
+            else:
+                row = latest_measurement(s.model_measurements if _on_model(cap) else s.measurements, cap.attribute_key, None)
+            scope = None if row is None else ("model" if _on_model(cap) else "this_offering")
+            same = None
+            if profile and not _usable(row):
+                # Quality belongs to the model: use its evaluation through another offering.
+                same = siblings.get(cap.task_profile, {}).get(s.offering.model_id)
+                if same is not None and sibling_rows.get(same.quality.measurement_id) is not None:
+                    row, scope = sibling_rows[same.quality.measurement_id], "same_model"
+                else:
+                    same = None
             raw = (row.value or {}) if row else {}
-            usable = row is not None and row.status == MeasurementStatus.SUPPORTED.value and isinstance(raw.get("raw"), (int, float))
+            usable = _usable(row)
             ci = raw.get("ci") or [None, None]
             ci_low, ci_high = (ci + [None, None])[:2] if usable else (None, None)
             status = "supported" if usable else (
                 "not_evaluated" if row is None else "conflicting" if row.status == MeasurementStatus.CONFLICTING.value else "withdrawn"
             )
-            same = siblings.get(cap.task_profile, {}).get(s.offering.model_id) if cap.task_profile and not usable else None
             items.append((cap, row, CapabilityEvidence(
                 capability=cap.id, status=status, value=float(raw["raw"]) if usable else None,
                 ci_low=ci_low, ci_high=ci_high,
@@ -254,6 +281,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 last_verified_at=(row.last_verified_at or row.observed_at) if row else None,
                 freshness=freshness(row, cap.origin, now),
                 same_model_evaluation=same.as_dict() if same else None,
+                scope=scope,
             )))
         evidence[s.offering.id] = items
 
@@ -270,13 +298,15 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 kept.append(s)
         screened = kept
 
-    source_ids = {row.evidence_id for items in evidence.values() for _, row, _ in items if row is not None and row.evidence_id}
-    sources = {e.id: e for e in db.execute(select(EvidenceSource).where(EvidenceSource.id.in_(source_ids))).scalars()} if source_ids else {}
+    sources = sources_by_id(db, [
+        *(row.evidence_id for items in evidence.values() for _, row, _ in items if row is not None),
+        *(s.pricing_evidence_id for s in screened),
+    ])
     for items in evidence.values():
         for cap, row, ev in items:
             src = sources.get(row.evidence_id) if row is not None else None
             if src is not None:
-                ev.source = SourceOut(type=src.type, uri=src.uri, method=src.method)
+                ev.source = src
                 ev.origin = ORIGIN_OF_EVIDENCE_TYPE.get(src.type, cap.origin).value
 
     # Objectives. Graded capabilities share the quality weight equally.
@@ -354,14 +384,19 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 line = f"{cap.id}: {_fmt(ev.value)}"
                 if ev.ci_low is not None:
                     line += f" (95% interval {_fmt(ev.ci_low)}-{_fmt(ev.ci_high)}, {ev.sample_size} tasks, ranked on {_fmt(ev.ranked_on)})"
+                if ev.scope == "same_model" and ev.same_model_evaluation:
+                    sm = ev.same_model_evaluation
+                    line += (
+                        f"; measured on the same model through {sm.provider_name}, not through this offering: "
+                        "a host can serve a model differently (e.g. quantized)"
+                    )
                 why.append(line)
-            elif ev.same_model_evaluation:
-                sm = ev.same_model_evaluation
-                why.append(f"{cap.id}: not evaluated here; the same model scored {_fmt(sm.score)} through {sm.provider_name} (not used in ranking)")
             else:
                 why.append(f"{cap.id}: {ev.status.replace('_', ' ')}")
             if ev.freshness == "outdated":
                 why.append(f"{cap.id}: evidence is outdated (last confirmed {ev.last_verified_at:%Y-%m-%d})")
+        if s.endpoints:
+            why.append(endpoint_note(s.endpoints))
         if s.cost_per_1k is None:
             why.append("cost: unknown (no complete price on file)")
         if oid in front:
@@ -381,7 +416,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
             why.append(line)
         if s.free:
             why.append("free variant: $0 and usually rate-limited")
-        connection = connection_for(s.provider_name, s.offering.provider_model_name, regions)
+        connection = connection_for(s.provider_name, s.offering.provider_model_name, regions, s.routes)
         candidates.append(SelectCandidate(
             rank=rank,
             model=ModelRef(id=s.offering.model_id, name=s.model_name, developer=s.offering.model.developer.name if s.offering.model.developer else None),
@@ -399,6 +434,8 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
             is_free_variant=s.free,
             why=why,
             connection=ConnectionOut(**connection) if connection else None,
+            pricing_source=sources.get(s.pricing_evidence_id),
+            endpoints=[EndpointOut(**e.as_dict()) for e in s.endpoints],
         ))
 
     interpretation = Interpretation(

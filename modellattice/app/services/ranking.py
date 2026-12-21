@@ -66,6 +66,11 @@ class DimensionScore:
     normalized_score: float | None  # None = unknown; never counted as 0
     status: str = MeasurementStatus.UNKNOWN.value  # supported | unknown | conflicting
     last_verified_at: dt.datetime | None = None  # None for cost: its age is reported as pricing_age_hours
+    evidence_id: uuid.UUID | None = None  # the row's EvidenceSource, so a response can say where it came from
+    # Whose value it is: "model" (a fact about the model, shared by every
+    # offering), "this_offering", "same_model" (measured on another offering
+    # of the model) or None (cost, or nothing on file).
+    scope: str | None = None
 
 
 @dataclasses.dataclass
@@ -148,19 +153,59 @@ def _group_by_subject(
     return grouped
 
 
-def _dimension_measurements(
+# Measured by calling a model through one offering, but a fact about the
+# model: an offering without its own row uses the same model's best one.
+_FOLLOWS_THE_MODEL = {"task_quality_score"}
+
+
+def _same_model_rows(
     db: Session, offerings: list[Offering], key: str, task_profile: str | None
-) -> dict[uuid.UUID, Measurement | None]:
-    """The current row per offering id for a measured dimension. Model-
-    level dimensions (e.g. parameter_count) are looked up by the offering's
-    model, so every offering of one model shares the value."""
+) -> dict[uuid.UUID, Measurement]:
+    """Per model id, its best usable row for this dimension from any of its
+    offerings: the most scored tasks, then the newest."""
+    model_ids = {o.model_id for o in offerings}
+    siblings = dict(db.execute(select(Offering.id, Offering.model_id).where(Offering.model_id.in_(model_ids))).all())
+    best: dict[uuid.UUID, Measurement] = {}
+    for oid, rows in _group_by_subject(db, key, SubjectType.OFFERING.value, set(siblings)).items():
+        row = latest_measurement(rows, key, task_profile)
+        if numeric_value(row) is None:
+            continue
+        current = best.get(siblings[oid])
+        if current is None or (row.sample_size or 0, row.observed_at or _EPOCH) > (current.sample_size or 0, current.observed_at or _EPOCH):
+            best[siblings[oid]] = row
+    return best
+
+
+def _dimension_rows(
+    db: Session, offerings: list[Offering], key: str, task_profile: str | None
+) -> dict[uuid.UUID, tuple[Measurement | None, str | None]]:
+    """(current row, scope) per offering id for a measured dimension.
+    Model-level dimensions (e.g. parameter_count, intelligence_index) are
+    looked up by the offering's model, so every offering of one model
+    shares the value."""
     dim = resolve_dimension(key)
     by_model = dim.subject_type == SubjectType.MODEL.value
     subject_ids = {(o.model_id if by_model else o.id) for o in offerings}
     grouped = _group_by_subject(db, key, dim.subject_type, subject_ids)
-    return {
-        o.id: latest_measurement(grouped.get(o.model_id if by_model else o.id, []), key, task_profile) for o in offerings
-    }
+    out: dict[uuid.UUID, tuple[Measurement | None, str | None]] = {}
+    for o in offerings:
+        row = latest_measurement(grouped.get(o.model_id if by_model else o.id, []), key, task_profile)
+        out[o.id] = (row, ("model" if by_model else "this_offering") if row is not None else None)
+    if key in _FOLLOWS_THE_MODEL:
+        missing = [o for o in offerings if numeric_value(out[o.id][0]) is None]
+        if missing:
+            same = _same_model_rows(db, missing, key, task_profile)
+            for o in missing:
+                if o.model_id in same:
+                    out[o.id] = (same[o.model_id], "same_model")
+    return out
+
+
+def _dimension_measurements(
+    db: Session, offerings: list[Offering], key: str, task_profile: str | None
+) -> dict[uuid.UUID, Measurement | None]:
+    """The current row per offering id for a measured dimension."""
+    return {oid: row for oid, (row, _) in _dimension_rows(db, offerings, key, task_profile).items()}
 
 
 def collect_dimension_values(
@@ -209,7 +254,11 @@ def _cost_values(db: Session, offering_ids: set[uuid.UUID], tokens: TaskTokens =
     only - a non-known price, e.g. OpenRouter's variable-price routers, has
     no real amount to use)."""
     prices: dict[uuid.UUID, dict[str, PricePoint]] = {}
-    stmt = select(PricePoint).where(PricePoint.effective_to.is_(None)).order_by(PricePoint.effective_from.desc())
+    stmt = (
+        select(PricePoint)
+        .where(PricePoint.effective_to.is_(None), PricePoint.deployment_id.is_(None))
+        .order_by(PricePoint.effective_from.desc())
+    )
     for p in db.execute(stmt).scalars():
         prices.setdefault(p.offering_id, {}).setdefault(p.price_type, p)
     out: dict[uuid.UUID, float | None] = {}
@@ -294,7 +343,7 @@ def rank_offerings(
     precomputed_values = precomputed_values or {}
     per_dim_scores: dict[str, dict[uuid.UUID, float | None]] = {}
     per_dim_values: dict[str, dict[uuid.UUID, float | None]] = {}
-    per_dim_rows: dict[str, dict[uuid.UUID, Measurement | None]] = {}
+    per_dim_rows: dict[str, dict[uuid.UUID, tuple[Measurement | None, str | None]]] = {}
     for dw in weighted_dimensions:
         key = dw.attribute_key
         dim = resolve_dimension(key)
@@ -302,8 +351,8 @@ def rank_offerings(
         if values is None and key == COST_KEY:
             values = _cost_values(db, {o.id for o in offerings}, tokens)
         elif values is None:
-            per_dim_rows[key] = _dimension_measurements(db, offerings, key, task_profile)
-            values = {oid: numeric_value(m) for oid, m in per_dim_rows[key].items()}
+            per_dim_rows[key] = _dimension_rows(db, offerings, key, task_profile)
+            values = {oid: numeric_value(m) for oid, (m, _) in per_dim_rows[key].items()}
         per_dim_values[key] = values
         if mode == "relative":
             per_dim_scores[key] = relative_score(values, dim)
@@ -318,11 +367,13 @@ def rank_offerings(
         for dw in weighted_dimensions:
             norm = per_dim_scores[dw.attribute_key].get(o.id)
             value = per_dim_values[dw.attribute_key].get(o.id)
-            row = per_dim_rows.get(dw.attribute_key, {}).get(o.id)
+            row, scope = per_dim_rows.get(dw.attribute_key, {}).get(o.id, (None, None))
             scores.append(DimensionScore(
                 dw.attribute_key, value, norm,
                 status=row.status if row else (MeasurementStatus.UNKNOWN if value is None else MeasurementStatus.SUPPORTED).value,
                 last_verified_at=(row.last_verified_at or row.observed_at) if row else None,
+                evidence_id=row.evidence_id if row else None,
+                scope=scope,
             ))
             if norm is not None:
                 known_weight += dw.weight
