@@ -68,7 +68,9 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
 
     sources = sources_by_id(db, [
         evidence_id for c in result.candidates
-        for evidence_id in (c.quality_evidence_id, c.pricing_evidence_id, *(s.evidence_id for s in c.capability_scores))
+        for evidence_id in (
+            c.quality_evidence_id, c.pricing_evidence_id, c.latency_evidence_id, *(s.evidence_id for s in c.capability_scores),
+        )
     ])
     recs = []
     for i, c in enumerate(result.candidates, start=1):
@@ -103,6 +105,8 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                 coverage=c.coverage,
                 connection=ConnectionOut(**c.connection) if c.connection else None,
                 pricing_source=sources.get(c.pricing_evidence_id),
+                p95_latency_ms=c.p95_latency_ms,
+                latency_source=sources.get(c.latency_evidence_id),
                 endpoints=[EndpointOut(**e.as_dict()) for e in c.endpoints],
             )
         )

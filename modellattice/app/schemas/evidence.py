@@ -35,4 +35,6 @@ class EndpointOut(BaseModel):
     max_output_tokens: int | None = None
     per_1k_tasks_usd: float | None = None
     pricing_age_hours: float | None = None
+    uptime_1d_percent: float | None = None  # null = not published
+    uptime_checked_at: dt.datetime | None = None
     unverified_constraints: list[str] = []

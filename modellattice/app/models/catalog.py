@@ -8,7 +8,7 @@ separate again from a specific Deployment (region/hardware/serving config).
 import datetime as dt
 import uuid
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -115,6 +115,9 @@ class Deployment(Base):
     features: Mapped[dict | None] = mapped_column(JSON)  # e.g. {"tool_calling": true, "json_schema_output": false}
     last_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     retired_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))  # no longer listed; never deleted
+    # Percent of requests that succeeded over the last day, as the host last
+    # published it (read at last_verified_at). None = not published.
+    uptime_1d: Mapped[float | None] = mapped_column(Float)
 
     offering: Mapped[Offering] = relationship(back_populates="deployments")
 

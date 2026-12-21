@@ -165,6 +165,8 @@ class Candidate:
     endpoints: list["EndpointOption"] = dataclasses.field(default_factory=list)
     pricing_evidence_id: uuid.UUID | None = None
     quality_evidence_id: uuid.UUID | None = None
+    p95_latency_ms: float | None = None
+    latency_evidence_id: uuid.UUID | None = None
 
 
 def resolve_quality(
@@ -204,13 +206,23 @@ class RecommendResult:
     fallback_chain: list[uuid.UUID]
 
 
+# Bits per weight for each quantization a host publishes. A name not listed
+# here is treated as unpublished, never guessed.
+QUANTIZATION_BITS = {
+    "int4": 4, "fp4": 4, "mxfp4": 4, "nvfp4": 4, "fp6": 6, "int8": 8, "fp8": 8, "mxfp8": 8,
+    "fp16": 16, "bf16": 16, "fp32": 32,
+}
+
+
 def _check_hard_constraints(
     offering: Offering, constraints: Constraints, workload: Workload | None,
     cost_per_1k: float | None, p95_latency_ms: float | None, context_tokens: float | None,
-    features: dict | None = None,
+    features: dict | None = None, endpoint: Deployment | None = None,
 ) -> tuple[str | None, list[str]]:
     """Returns (exclusion reason or None, limits that could not be checked).
-    `features` overrides the offering's own, to check one endpoint.
+    `features` overrides the offering's own, and `endpoint` is the endpoint
+    being checked, if any: uptime and quantization are known only per
+    endpoint.
 
     Missing evidence is "unknown", not a failure (v0.1 Section 5.1), so it
     doesn't exclude - but the caller must be told, or a limit nothing was
@@ -275,6 +287,21 @@ def _check_hard_constraints(
             unverified.append("max_cost_per_1k_tasks_usd")
         elif cost_per_1k > constraints.max_cost_per_1k_tasks_usd:
             return f"cost ${cost_per_1k:.2f} per 1k tasks exceeds ceiling ${constraints.max_cost_per_1k_tasks_usd:.2f}", []
+
+    if constraints.min_quantization_bits is not None:
+        quantization = endpoint.quantization if endpoint is not None else None
+        bits = QUANTIZATION_BITS.get((quantization or "").casefold())
+        if bits is None:
+            unverified.append("min_quantization_bits")
+        elif bits < constraints.min_quantization_bits:
+            return f"quantization {quantization} ({bits}-bit) is below the required {constraints.min_quantization_bits}-bit", []
+
+    if constraints.min_uptime_percent is not None:
+        uptime = endpoint.uptime_1d if endpoint is not None else None
+        if uptime is None:
+            unverified.append("min_uptime_percent")
+        elif uptime < constraints.min_uptime_percent:
+            return f"uptime {uptime:g}% over the last day is below the required {constraints.min_uptime_percent:g}%", []
 
     if constraints.max_p95_latency_ms is not None:
         if p95_latency_ms is None:
@@ -354,6 +381,7 @@ class EndpointOption:
             "route": d.route, "host": d.host_name, "quantization": d.quantization, "service_tier": d.service_tier,
             "context_tokens": self.context_tokens, "max_output_tokens": d.max_output_tokens,
             "per_1k_tasks_usd": self.cost_per_1k, "pricing_age_hours": self.pricing_age_hours,
+            "uptime_1d_percent": d.uptime_1d, "uptime_checked_at": d.last_verified_at,
             "unverified_constraints": self.unverified,
         }
 
@@ -377,6 +405,7 @@ class Screened:
     model_measurements: list[Measurement] = dataclasses.field(default_factory=list)  # rows about the model itself
     endpoints: list[EndpointOption] = dataclasses.field(default_factory=list)  # best first; empty = no endpoint data
     pricing_evidence_id: uuid.UUID | None = None
+    latency_measurement: Measurement | None = None  # the row p95_latency_ms came from
 
     @property
     def routes(self) -> list[str]:
@@ -397,6 +426,7 @@ def _endpoint_reason_label(reason: str) -> str:
     for prefix, label in (
         ("missing required feature: ", "without "), ("required feature not confirmed for this offering: ", "unconfirmed "),
         ("context window", "too small a context window"), ("cost ", "over the cost ceiling"),
+        ("quantization ", "below the required quantization"), ("uptime ", "below the required uptime"),
     ):
         if reason.startswith(prefix):
             return label + reason[len(prefix):] if label.endswith(" ") else label
@@ -471,7 +501,8 @@ def screen_offerings(
         pricing_evidence_id = _price_evidence(own_prices)
 
         o_measurements = measurements_by_offering.get(offering.id, [])
-        p95_latency_ms = numeric_value(_latest_measurement(o_measurements, "p95_latency_ms", task_profile))
+        latency_m = _latest_measurement(o_measurements, "p95_latency_ms", task_profile)
+        p95_latency_ms = numeric_value(latency_m)
         context_m = _latest_measurement(o_measurements, "max_context_tokens", None)
         context_tokens = numeric_value(context_m) if context_m else (offering.limits or {}).get("max_context_tokens")
 
@@ -486,7 +517,7 @@ def screen_offerings(
                 ep_context = d.context_tokens or context_tokens
                 ep_reason, ep_unverified = _check_hard_constraints(
                     offering, constraints, workload, ep_cost, p95_latency_ms, ep_context,
-                    features={**(offering.api_features or {}), **(d.features or {})},
+                    features={**(offering.api_features or {}), **(d.features or {})}, endpoint=d,
                 )
                 if ep_reason:
                     reasons.append(ep_reason)
@@ -519,7 +550,7 @@ def screen_offerings(
             offering, provider_name, model_name, cost_per_1k, pricing_age_hours, o_measurements,
             p95_latency_ms, context_tokens, unverified, free,
             model_measurements=measurements_by_model.get(offering.model_id, []), endpoints=options,
-            pricing_evidence_id=pricing_evidence_id,
+            pricing_evidence_id=pricing_evidence_id, latency_measurement=latency_m if p95_latency_ms is not None else None,
         ))
     return screened, excluded
 
@@ -529,10 +560,17 @@ def _price_evidence(prices: dict) -> uuid.UUID | None:
     return row.source_evidence_id if row else None
 
 
+def latency_note(m: Measurement) -> str:
+    over = f"on {(m.context or {})['task_profile']}" if (m.context or {}).get("task_profile") else "across all task types"
+    calls = f" from {m.sample_size} calls" if m.sample_size else ""
+    return f"p95 latency {numeric_value(m):,.0f} ms{calls} {over}, measured by ModelLattice through the host's default routing"
+
+
 def endpoint_note(endpoints: list[EndpointOption]) -> str:
     best = endpoints[0].deployment
+    uptime = f"{best.uptime_1d:g}% uptime over the last day" if best.uptime_1d is not None else "uptime not published"
     note = (
-        f"served by endpoint {best.route} ({best.host_name}, quantization {best.quantization or 'not published'}); "
+        f"served by endpoint {best.route} ({best.host_name}, quantization {best.quantization or 'not published'}, {uptime}); "
         "cost, context and features are that endpoint's"
     )
     if len(endpoints) > 1:
@@ -578,6 +616,8 @@ def build_recommendation(
 
         if s.endpoints:
             why.append(endpoint_note(s.endpoints))
+        if s.latency_measurement is not None:
+            why.append(latency_note(s.latency_measurement))
         if same_model is not None:
             why.append(same_model_note(same_model))
         if q.measurement_id is not None:
@@ -620,6 +660,8 @@ def build_recommendation(
                 endpoints=s.endpoints,
                 pricing_evidence_id=s.pricing_evidence_id,
                 quality_evidence_id=q.evidence_id,
+                p95_latency_ms=s.p95_latency_ms,
+                latency_evidence_id=s.latency_measurement.evidence_id if s.latency_measurement is not None else None,
             )
         )
 

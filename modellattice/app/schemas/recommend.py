@@ -24,6 +24,9 @@ class _StrictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+QuantizationBits = Literal[4, 6, 8, 16, 32]
+
+
 class Constraints(_StrictRequest):
     """Hard limits. A candidate known to break one is excluded. If there is
     no evidence either way, a numeric limit or modality is reported in
@@ -41,6 +44,13 @@ class Constraints(_StrictRequest):
     no_training_on_inputs: bool | None = None
     requires: list[Feature] = Field(default_factory=list)
     excluded_providers: list[str] = Field(default_factory=list)
+    min_uptime_percent: float | None = Field(
+        default=None, ge=0, le=100,
+        description="per endpoint: share of requests that succeeded over the last day, as the host last published it",
+    )
+    min_quantization_bits: QuantizationBits | None = Field(
+        default=None, description="per endpoint: e.g. 8 accepts fp8, int8 and 16-bit; 16 accepts only fp16, bf16 and fp32",
+    )
 
 
 class Workload(_StrictRequest):
@@ -167,6 +177,8 @@ class Recommendation(BaseModel):
     connection: ConnectionOut | None = None
     is_free_variant: bool = False
     pricing_source: SourceOut | None = None
+    p95_latency_ms: float | None = None  # null = not measured; see why for how it was measured
+    latency_source: SourceOut | None = None
     endpoints: list[EndpointOut] = Field(
         default_factory=list,
         description="the offering's endpoints that meet the request, best first; cost is the first one's. Empty when no endpoint data is on file",

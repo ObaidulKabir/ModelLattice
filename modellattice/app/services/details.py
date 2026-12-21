@@ -142,6 +142,7 @@ def offering_detail(db: Session, offering_id: uuid.UUID) -> OfferingDetail | Non
                 status=d.status, context_tokens=d.context_tokens, max_output_tokens=d.max_output_tokens,
                 features=d.features, input_per_1m_usd=_amount(ep_prices.get(d.id, {}), PriceType.INPUT_TOKEN.value),
                 output_per_1m_usd=_amount(ep_prices.get(d.id, {}), PriceType.OUTPUT_TOKEN.value),
+                uptime_1d_percent=d.uptime_1d,
                 last_verified_at=d.last_verified_at, source=sources.get(d.source_evidence_id),
             )
             for d in endpoints

@@ -40,6 +40,7 @@ class RawEndpoint:
     supports_json_schema_output: bool | None = None
     price_input_per_token_usd: float | None = None
     price_output_per_token_usd: float | None = None
+    uptime_1d: float | None = None  # percent of requests that succeeded over the last day
 
 
 @dataclasses.dataclass
@@ -362,6 +363,7 @@ def ingest_endpoints(
             deployment.retired_at = None
             deployment.source_evidence_id = _evidence()
         deployment.last_verified_at = now
+        deployment.uptime_1d = raw.uptime_1d  # an operating statistic: refreshed, no new evidence
         for price_type, per_token in (
             (PriceType.INPUT_TOKEN.value, raw.price_input_per_token_usd),
             (PriceType.OUTPUT_TOKEN.value, raw.price_output_per_token_usd),

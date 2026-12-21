@@ -60,6 +60,7 @@ from app.services.recommender import (
     Screened,
     _residency_note,
     endpoint_note,
+    latency_note,
     same_model_evaluations,
     screen_offerings,
 )
@@ -177,6 +178,8 @@ def _constraints(req: SelectRequest, required: list[Capability]) -> Constraints:
         no_training_on_inputs=True if c.no_training_on_inputs else None,
         requires=[cap.feature for cap in required],
         excluded_providers=c.excluded_providers,
+        min_uptime_percent=c.min_uptime_percent,
+        min_quantization_bits=c.min_quantization_bits,
     )
 
 
@@ -201,6 +204,10 @@ def _hard_requirement_lines(req: SelectRequest, required: list[Capability]) -> l
         lines.append("provider confirms no training on inputs")
     if c.excluded_providers:
         lines.append(f"not from: {', '.join(c.excluded_providers)}")
+    if c.min_uptime_percent is not None:
+        lines.append(f"endpoint uptime >= {c.min_uptime_percent:g}% over the last day")
+    if c.min_quantization_bits is not None:
+        lines.append(f"endpoint quantization >= {c.min_quantization_bits}-bit")
     if c.require_capability_evidence:
         lines.append("evidence on file for every requested graded capability")
     lines.append("callable now: not deprecated, retired or batch-only" + ("" if req.include_free_variants else ", not a $0 free variant"))
@@ -301,6 +308,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
     sources = sources_by_id(db, [
         *(row.evidence_id for items in evidence.values() for _, row, _ in items if row is not None),
         *(s.pricing_evidence_id for s in screened),
+        *(s.latency_measurement.evidence_id for s in screened if s.latency_measurement is not None),
     ])
     for items in evidence.values():
         for cap, row, ev in items:
@@ -397,6 +405,8 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 why.append(f"{cap.id}: evidence is outdated (last confirmed {ev.last_verified_at:%Y-%m-%d})")
         if s.endpoints:
             why.append(endpoint_note(s.endpoints))
+        if s.latency_measurement is not None:
+            why.append(latency_note(s.latency_measurement))
         if s.cost_per_1k is None:
             why.append("cost: unknown (no complete price on file)")
         if oid in front:
@@ -435,6 +445,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
             why=why,
             connection=ConnectionOut(**connection) if connection else None,
             pricing_source=sources.get(s.pricing_evidence_id),
+            latency_source=sources.get(s.latency_measurement.evidence_id) if s.latency_measurement is not None else None,
             endpoints=[EndpointOut(**e.as_dict()) for e in s.endpoints],
         ))
 
