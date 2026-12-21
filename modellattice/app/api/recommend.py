@@ -106,6 +106,8 @@ def recommend(req: RecommendRequest, db: Session = Depends(get_db)):
                 connection=ConnectionOut(**c.connection) if c.connection else None,
                 pricing_source=sources.get(c.pricing_evidence_id),
                 p95_latency_ms=c.p95_latency_ms,
+                cost_breakdown=c.cost_breakdown,
+                long_context_tier=c.long_context_tier,
                 latency_source=sources.get(c.latency_evidence_id),
                 endpoints=[EndpointOut(**e.as_dict()) for e in c.endpoints],
             )

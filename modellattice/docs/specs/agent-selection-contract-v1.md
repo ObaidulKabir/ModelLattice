@@ -51,7 +51,12 @@ with the evidence, cost, trade-offs and connection for each choice.
 | `constraints.min_uptime_percent` | Per endpoint: the lowest acceptable share of requests that succeeded over the last day, as the host last published it. |
 | `constraints.min_quantization_bits` | Per endpoint: `4`, `6`, `8`, `16` or `32`. `8` accepts fp8, int8 and 16-bit; `16` accepts fp16, bf16 and fp32. |
 | `constraints.require_capability_evidence` | Exclude candidates with no evidence for a requested graded capability. Off by default. |
-| `workload.avg_input_tokens`, `avg_output_tokens` | Size of a typical task (default 500 and 300). Used for every cost, and the context window must hold it. |
+| `workload.avg_input_tokens`, `avg_output_tokens` | Size of a typical task (default 500 and 300). Used for every cost. |
+| `workload.avg_reasoning_tokens` | Hidden reasoning tokens per task (default 0), at the reasoning price, or the output price when none is published. |
+| `workload.cached_input_share` | Share of input read from the provider's prompt cache, 0 to 1 (default 0), at the cache-read price, or the input price when none is published. |
+| `workload.avg_audio_input_tokens`, `avg_audio_output_tokens` | Audio per task in the model's audio tokens (default 0). With no audio price on file the cost is unknown. |
+| `workload.requests_per_task` | Model calls per task (default 1). A per-request fee applies to each; the task's tokens are spread over them, and the context window must hold one request. |
+| `workload.web_searches_per_task` | Web searches per task (default 0). With no search price on file the cost is unknown. |
 | `preferences.quality`, `cost`, `latency` | Relative weights of the objectives (default 1, 1, 0). At least one must be above 0. |
 | `include_free_variants` | Include $0 listings, which are usually rate-limited. Off by default. |
 | `limit` | How many candidates to return, 1 to 50 (default 10). |
@@ -191,8 +196,15 @@ Each candidate has:
   - `observed_at`, `last_verified_at` and `freshness`;
   - `same_model_evaluation`: where it was measured, when `scope` is
     `same_model`.
-- **Operations:** `cost` (per task and per 1,000 tasks, price age),
+- **Operations:** `cost` (per task and per 1,000 tasks, price age,
+  `breakdown` per 1,000 tasks by charge, and `long_context_tier`, the
+  prompt size over which the prices used apply, when a tier applied),
   `pricing_source`, `p95_latency_ms`, `latency_source` and `context_tokens`.
+  Image, video and file inputs and image or video outputs aren't costed:
+  how many tokens they take isn't published per model. When the request
+  needs one of them, `why` says the cost leaves it out, and a
+  `max_cost_per_task_usd` under which the rest of the task falls is listed
+  in `unverified_constraints`. Over the ceiling still excludes.
 - **Endpoints:** `endpoints[]`, the qualifying endpoints, cheapest first:
   route, host, quantization, service tier, context, output limit, cost per
   1,000 tasks, price age, `uptime_1d_percent` with `uptime_checked_at`, and
@@ -238,13 +250,22 @@ with `GET /v1/evidence/{id}`.
   `constraints.min_uptime_percent`, `constraints.min_quantization_bits`,
   `latency_source`, and `uptime_1d_percent` and `uptime_checked_at` on each
   endpoint. `p95_latency_ms` now has values: before, nothing measured it.
+- **2026-12-21, modalities.** Costs count every published charge, all
+  additive: the `workload` fields `avg_reasoning_tokens`,
+  `cached_input_share`, `avg_audio_input_tokens`,
+  `avg_audio_output_tokens`, `requests_per_task` and
+  `web_searches_per_task`, and `cost.breakdown` and
+  `cost.long_context_tier`. A listing priced per request is no longer
+  costed at $0, and a long prompt is costed at the long-context price.
+  `max_cost_per_task_usd` is now unverified when the request needs media
+  the cost leaves out.
 
 ## Not in version 1
 
 These come in the next steps of the plan:
 
 - domain evaluations;
-- more modalities;
+- costs of image, video and file inputs and image or video outputs;
 - live connection health. Uptime is the host's daily figure, read every 6
   hours, and latency comes from ModelLattice's evaluation calls only.
   OpenRouter doesn't publish per-endpoint latency, and latency that clients

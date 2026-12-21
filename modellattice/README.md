@@ -1087,7 +1087,18 @@ endpoint `min_uptime_percent` (over the last day) and
 - **Costs use your task size.** Pass `"workload": {"avg_input_tokens":
   100000, "avg_output_tokens": 500}`; the default is 500/300. The response
   repeats what was used in `cost_assumptions`. An offering whose context
-  window can't hold the stated task is excluded.
+  window can't hold one request of the task is excluded.
+- **Every published charge is counted.** The workload can also give
+  `avg_reasoning_tokens`, `cached_input_share`, `avg_audio_input_tokens`,
+  `avg_audio_output_tokens`, `requests_per_task` and
+  `web_searches_per_task`. OpenRouter's prices for cache reads and writes,
+  reasoning, audio, per request and per web search are stored, and so are
+  its long-context tiers (`price_point.min_prompt_tokens`: the price for a
+  request whose prompt is over that size). Each answer has a `cost_breakdown`
+  and says which tier applied. A charge the task needs with no price on
+  file makes the cost unknown, never smaller. Image, video and file inputs
+  aren't costed (their size in tokens isn't published per model), so a
+  cost ceiling for such a task is reported unverified.
 - **Quality belongs to the model; price and limits to the offering.** A
   third-party score (Artificial Analysis indexes) is stored once on the
   model and applies to every offering of it. A ModelLattice evaluation is

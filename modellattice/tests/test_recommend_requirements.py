@@ -12,6 +12,7 @@ from app.models.catalog import Deployment, Model, Offering, Provider
 from app.models.measurement import AttributeDefinition, Measurement
 from app.models.pricing import PricePoint
 from app.models.types import MeasurementStatus, PriceType, SubjectType
+from app.schemas.recommend import Workload
 
 NOW = dt.datetime.now(dt.timezone.utc)
 
@@ -222,14 +223,15 @@ def test_cost_and_its_ceiling_use_the_stated_task_size(client, db_session):
     cheap_output = _offering(db_session, "cheap-output", prices=(5.0, 1.0))
 
     recs, _, out = _ask(client)
-    assert out["cost_assumptions"] == {"avg_input_tokens": 500, "avg_output_tokens": 300}
+    assert out["cost_assumptions"] == Workload().model_dump()
+    assert (out["cost_assumptions"]["avg_input_tokens"], out["cost_assumptions"]["avg_output_tokens"]) == (500, 300)
     assert recs[str(cheap_input.id)]["est_cost_per_1k_tasks_usd"] == 6.5
     assert recs[str(cheap_output.id)]["est_cost_per_1k_tasks_usd"] == 2.8
 
     # A 100,000-token document: which one is cheaper flips, and so does the ceiling's answer.
     document = {"avg_input_tokens": 100_000, "avg_output_tokens": 500}
     recs, excluded, out = _ask(client, {"max_cost_per_1k_tasks_usd": 200}, workload=document)
-    assert out["cost_assumptions"] == document
+    assert out["cost_assumptions"] == {**Workload().model_dump(), **document}
     assert recs[str(cheap_input.id)]["est_cost_per_1k_tasks_usd"] == 110.0
     assert "$500.50" in excluded[str(cheap_output.id)]
 

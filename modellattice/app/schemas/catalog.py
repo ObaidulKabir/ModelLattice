@@ -51,6 +51,9 @@ class PricePointOut(BaseModel):
     effective_from: dt.datetime
     effective_to: dt.datetime | None
     last_verified_at: dt.datetime | None = None  # when a source last confirmed it, even if unchanged
+    # Set on a long-context tier: the price applies to a request whose prompt
+    # is strictly over this many tokens, in place of the base price.
+    min_prompt_tokens: int | None = None
     source: SourceOut | None = None
 
 

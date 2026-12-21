@@ -52,6 +52,7 @@ from app.schemas.select import (
 )
 from app.schemas.select import Exclusion as ExclusionOut
 from app.schemas.evidence import EndpointOut
+from app.services.cost import per_request_tokens
 from app.services.evidence import sources_by_id
 from app.services.ranking import latest_measurement
 from app.services.recommender import (
@@ -59,6 +60,7 @@ from app.services.recommender import (
     Exclusion,
     Screened,
     _residency_note,
+    cost_notes,
     endpoint_note,
     latency_note,
     same_model_evaluations,
@@ -75,6 +77,14 @@ _REASON_GROUPS = (
     "context window", "cost", "p95 latency", "free variant", "no usable evidence", "no endpoint meets the request",
     "no endpoint available",
 )
+
+
+# Screening is shared with /v1/recommend and names limits as that API does.
+_CONTRACT_NAMES = {"max_cost_per_1k_tasks_usd": "max_cost_per_task_usd"}
+
+
+def _contract_names(limits: list[str]) -> list[str]:
+    return [_CONTRACT_NAMES.get(name, name) for name in limits]
 
 
 def _reason_group(reason: str) -> str:
@@ -193,7 +203,7 @@ def _hard_requirement_lines(req: SelectRequest, required: list[Capability]) -> l
     lines += [f"{cap.id} (provider-declared)" for cap in required]
     if c.min_context_tokens:
         lines.append(f"context window >= {c.min_context_tokens:,} tokens")
-    lines.append(f"context window holds the stated task ({w.avg_input_tokens + w.avg_output_tokens:,} tokens)")
+    lines.append(f"context window holds one request of the stated task ({math.ceil(sum(per_request_tokens(w))):,} tokens)")
     if c.max_cost_per_task_usd is not None:
         lines.append(f"cost <= ${c.max_cost_per_task_usd} per task")
     if c.max_p95_latency_ms is not None:
@@ -238,7 +248,8 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
     sibling_ids = [e.quality.measurement_id for by_model in siblings.values() for e in by_model.values()]
     sibling_rows = {m.id: m for m in db.execute(select(Measurement).where(Measurement.id.in_(sibling_ids))).scalars()} if sibling_ids else {}
 
-    screened, excluded = screen_offerings(db, _constraints(req, required), req.workload, req.include_free_variants)
+    constraints = _constraints(req, required)
+    screened, excluded = screen_offerings(db, constraints, req.workload, req.include_free_variants)
 
     # Evidence per candidate. Sources are looked up once, at the end.
     evidence: dict[uuid.UUID, list[tuple[Capability, Measurement | None, CapabilityEvidence]]] = {}
@@ -378,7 +389,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
         oid = s.offering.id
         score, coverage = scores[oid]
         why = (
-            [f"NOT checked, no evidence on file: {', '.join(s.unverified)}", "meets every other hard constraint"]
+            [f"NOT checked, no evidence on file: {', '.join(_contract_names(s.unverified))}", "meets every other hard constraint"]
             if s.unverified else ["meets every hard constraint"]
         )
         regions = None
@@ -409,6 +420,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
             why.append(latency_note(s.latency_measurement))
         if s.cost_per_1k is None:
             why.append("cost: unknown (no complete price on file)")
+        why += cost_notes(s.cost, constraints, req.workload)
         if oid in front:
             line = "on the trade-off front: no other candidate is at least as good on every objective"
             if top is not None and oid != top.offering.id:
@@ -437,10 +449,12 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
             capabilities=[ev for _, _, ev in evidence[oid]],
             cost=CostOut(
                 per_task_usd=round(s.cost_per_1k / 1000, 6), per_1k_tasks_usd=s.cost_per_1k, pricing_age_hours=s.pricing_age_hours,
+                breakdown=s.cost.breakdown if s.cost is not None else {},
+                long_context_tier=s.cost.long_context_tier if s.cost is not None else None,
             ) if s.cost_per_1k is not None else None,
             p95_latency_ms=s.p95_latency_ms,
             context_tokens=s.context_tokens,
-            unverified_constraints=s.unverified,
+            unverified_constraints=_contract_names(s.unverified),
             is_free_variant=s.free,
             why=why,
             connection=ConnectionOut(**connection) if connection else None,

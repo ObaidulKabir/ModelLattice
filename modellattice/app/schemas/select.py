@@ -133,6 +133,8 @@ class CostOut(BaseModel):
     per_task_usd: float
     per_1k_tasks_usd: float
     pricing_age_hours: float | None = None
+    breakdown: dict[str, float] = Field(default_factory=dict, description="per 1,000 tasks, by charge")
+    long_context_tier: int | None = None  # the prompt size over which the prices used apply, when a tier applied
 
 
 class ModelRef(BaseModel):

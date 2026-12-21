@@ -18,7 +18,7 @@ from app.schemas.catalog import ModelDetail, ModelOut, OfferingDetail, OfferingO
 from app.schemas.evidence import EvidenceOut
 from app.schemas.recommend import ConnectionOut
 from app.services.alternatives import find_alternatives
-from app.services.cost import estimate_cost_per_1k_tasks, get_current_prices
+from app.services.cost import current_price_rows, estimate_cost_per_1k_tasks
 from app.services.details import evidence_detail, model_detail, offering_detail, price_sources
 from app.services.evidence import sources_by_id
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
@@ -99,10 +99,8 @@ def get_offering(offering_id: uuid.UUID, db: Session = Depends(get_db)):
 
 @router.get("/offerings/{offering_id}/prices", response_model=list[PricePointOut])
 def offering_prices(offering_id: uuid.UUID, db: Session = Depends(get_db)):
-    prices = get_current_prices(db, offering_id)
-    if not prices:
-        return []
-    return price_sources(db, list(prices.values()))
+    prices = current_price_rows(db, offering_id)  # tiers included
+    return price_sources(db, prices) if prices else []
 
 
 @router.get("/offerings/{offering_id}/regression")

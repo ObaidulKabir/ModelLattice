@@ -22,6 +22,7 @@ from app.models.catalog import Deployment, Model, Offering, Provider
 from app.models.measurement import EvidenceSource, Measurement
 from app.models.pricing import PricePoint
 from app.models.types import EvidenceType, MeasurementStatus, OfferingLifecycle, PriceState, PriceType, ProviderType, SubjectType
+from app.services.cost import PER_1M_TOKENS, unit_for
 
 
 @dataclasses.dataclass
@@ -41,6 +42,8 @@ class RawEndpoint:
     price_input_per_token_usd: float | None = None
     price_output_per_token_usd: float | None = None
     uptime_1d: float | None = None  # percent of requests that succeeded over the last day
+    extra_prices: dict[str, float] | None = None  # see RawOffering
+    price_tiers: dict[int, dict[str, float]] | None = None
 
 
 @dataclasses.dataclass
@@ -82,6 +85,13 @@ class RawOffering:
     # endpoints on file are kept); [] = the host lists none.
     endpoints: list[RawEndpoint] | None = None
     endpoints_source_uri: str | None = None
+    # Prices beyond input and output tokens: price_type -> amount in its unit
+    # (per 1M tokens, per request, per search). None = not read by this
+    # connector (nothing on file is closed); {} = none published.
+    extra_prices: dict[str, float] | None = None
+    # Long-context tiers: min_prompt_tokens -> {price_type: amount}. Each
+    # replaces the base prices for a request whose prompt is over it.
+    price_tiers: dict[int, dict[str, float]] | None = None
 
 
 @dataclasses.dataclass
@@ -101,6 +111,7 @@ class IngestSummary:
     endpoints_retired: int = 0
     endpoint_prices_written: int = 0
     endpoint_reads_failed: int = 0  # listings whose endpoints couldn't be read this run (those on file are kept)
+    prices_closed: int = 0  # extra prices and tiers no longer published (effective_to set, never deleted)
 
 
 def _get_or_create_provider(db: Session, name: str, ptype: str) -> Provider:
@@ -141,10 +152,13 @@ def _get_or_create_offering(db: Session, model_id: uuid.UUID, provider_id: uuid.
 def upsert_price(
     db: Session, offering_id: uuid.UUID, price_type: str, amount_per_1m: float,
     evidence_id: uuid.UUID | Callable[[], uuid.UUID], now: dt.datetime, deployment_id: uuid.UUID | None = None,
+    unit: str = PER_1M_TOKENS, min_prompt_tokens: int | None = None,
 ) -> bool:
     """Returns True if a new price_point row was written (price changed or
     this is the first observation). With `deployment_id`, the price of that
-    one endpoint; without it, the offering's own price.
+    one endpoint; without it, the offering's own price. `amount_per_1m` is
+    in `unit` (per 1M tokens unless stated), and `min_prompt_tokens` makes it
+    a long-context tier.
 
     A negative amount is never a real price - every connector that reaches
     here reports per-token prices straight from a source, and the only
@@ -160,10 +174,11 @@ def upsert_price(
         select(PricePoint).where(
             PricePoint.offering_id == offering_id, PricePoint.price_type == price_type, PricePoint.effective_to.is_(None),
             PricePoint.deployment_id.is_(None) if deployment_id is None else PricePoint.deployment_id == deployment_id,
+            PricePoint.min_prompt_tokens.is_(None) if min_prompt_tokens is None else PricePoint.min_prompt_tokens == min_prompt_tokens,
         )
     ).scalar_one_or_none()
     unchanged = (
-        current is not None and current.unit == "per_1m_tokens" and current.state == state
+        current is not None and current.unit == unit and current.state == state
         and (state != PriceState.KNOWN.value or abs(current.amount - stored_amount) < 1e-9)
     )
     if unchanged:
@@ -175,11 +190,45 @@ def upsert_price(
         evidence_id = evidence_id()
     db.add(
         PricePoint(
-            offering_id=offering_id, price_type=price_type, unit="per_1m_tokens", deployment_id=deployment_id,
-            amount=stored_amount, state=state, effective_from=now, last_verified_at=now, source_evidence_id=evidence_id,
+            offering_id=offering_id, price_type=price_type, unit=unit, deployment_id=deployment_id,
+            min_prompt_tokens=min_prompt_tokens, amount=stored_amount, state=state, effective_from=now,
+            last_verified_at=now, source_evidence_id=evidence_id,
         )
     )
     return True
+
+
+def upsert_extra_prices(
+    db: Session, offering_id: uuid.UUID, extra: dict[str, float], tiers: dict[int, dict[str, float]],
+    evidence_id: uuid.UUID | Callable[[], uuid.UUID], now: dt.datetime, summary: "IngestSummary",
+    deployment_id: uuid.UUID | None = None,
+) -> int:
+    """Stores prices beyond the base input and output token prices (other
+    charges, and long-context tiers) for an offering or one endpoint, and
+    closes any the source no longer publishes. Returns rows written."""
+    written, published = 0, set()
+    for price_type, amount in extra.items():
+        written += upsert_price(db, offering_id, price_type, amount, evidence_id, now, deployment_id, unit_for(price_type))
+        published.add((price_type, None))
+    for threshold, prices in tiers.items():
+        for price_type, amount in prices.items():
+            written += upsert_price(
+                db, offering_id, price_type, amount, evidence_id, now, deployment_id, unit_for(price_type), threshold,
+            )
+            published.add((price_type, threshold))
+    base = {PriceType.INPUT_TOKEN.value, PriceType.OUTPUT_TOKEN.value}
+    for row in db.execute(
+        select(PricePoint).where(
+            PricePoint.offering_id == offering_id, PricePoint.effective_to.is_(None),
+            PricePoint.deployment_id.is_(None) if deployment_id is None else PricePoint.deployment_id == deployment_id,
+        )
+    ).scalars():
+        if row.min_prompt_tokens is None and row.price_type in base:
+            continue  # the base prices, written separately
+        if (row.price_type, row.min_prompt_tokens) not in published:
+            row.effective_to = now
+            summary.prices_closed += 1
+    return written
 
 
 # Connectors run every 6 hours. A source that hasn't repeated its value for
@@ -372,6 +421,10 @@ def ingest_endpoints(
                 summary.endpoint_prices_written += int(
                     upsert_price(db, offering.id, price_type, per_token * 1_000_000, _evidence, now, deployment.id)
                 )
+        if raw.extra_prices is not None or raw.price_tiers is not None:
+            summary.endpoint_prices_written += upsert_extra_prices(
+                db, offering.id, raw.extra_prices or {}, raw.price_tiers or {}, _evidence, now, summary, deployment.id,
+            )
     for route, deployment in on_file.items():
         if route not in listed and deployment.retired_at is None:
             deployment.retired_at = now
@@ -448,6 +501,10 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
         if raw.price_output_per_token_usd is not None:
             changed = upsert_price(db, offering.id, PriceType.OUTPUT_TOKEN.value, raw.price_output_per_token_usd * 1_000_000, evidence.id, now)
             summary.price_points_written += int(changed)
+        if raw.extra_prices is not None or raw.price_tiers is not None:
+            summary.price_points_written += upsert_extra_prices(
+                db, offering.id, raw.extra_prices or {}, raw.price_tiers or {}, evidence.id, now, summary,
+            )
 
         written = 0
         written += write_feature_measurement(db, offering.id, "supports_tool_calling", raw.supports_tool_calling, evidence.id, now)

@@ -11,6 +11,7 @@ from app.models.decision import RecommendationLog
 from app.models.measurement import AttributeDefinition, EvidenceSource, Measurement
 from app.models.pricing import PricePoint
 from app.models.types import MeasurementStatus, PriceType, SubjectType
+from app.schemas.recommend import Workload
 
 NOW = dt.datetime.now(dt.timezone.utc)
 EXTRACTION = "structured-extraction@1"
@@ -150,8 +151,14 @@ def test_modalities_context_and_cost_per_task_are_hard_limits(client, db_session
         workload={"avg_input_tokens": 100_000, "avg_output_tokens": 1_000},
     )
     assert _ids(out) == [str(reader.id)]
-    assert cands[str(reader.id)]["cost"] == {"per_task_usd": 0.102, "per_1k_tasks_usd": 102.0, "pricing_age_hours": 0.0}
-    assert out["cost_assumptions"] == {"avg_input_tokens": 100_000, "avg_output_tokens": 1_000}
+    assert cands[str(reader.id)]["cost"] == {
+        "per_task_usd": 0.102, "per_1k_tasks_usd": 102.0, "pricing_age_hours": 0.0,
+        "breakdown": {"input": 100.0, "output": 2.0}, "long_context_tier": None,
+    }
+    # Image and file inputs aren't costed, so being under the ceiling isn't proven.
+    assert cands[str(reader.id)]["unverified_constraints"] == ["max_cost_per_task_usd"]
+    assert any("cost leaves out image input, file input" in w for w in cands[str(reader.id)]["why"])
+    assert out["cost_assumptions"] == {**Workload().model_dump(), "avg_input_tokens": 100_000, "avg_output_tokens": 1_000}
     assert out["excluded_by_reason"] == {"input_modalities": 1, "cost": 1}
 
 

@@ -76,6 +76,11 @@ class PriceType(str, enum.Enum):
     REASONING_TOKEN = "reasoning_token"
     IMAGE = "image"
     AUDIO_SECOND = "audio_second"
+    CACHE_WRITE_TOKEN = "cache_write_token"
+    AUDIO_INPUT_TOKEN = "audio_input_token"
+    AUDIO_OUTPUT_TOKEN = "audio_output_token"
+    REQUEST = "request"  # per request, unit "per_request"
+    WEB_SEARCH = "web_search"  # per search, unit "per_search"
     FINE_TUNING = "fine_tuning"
     HOSTING = "hosting"
 

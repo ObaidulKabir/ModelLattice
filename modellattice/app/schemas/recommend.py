@@ -55,10 +55,26 @@ class Constraints(_StrictRequest):
 
 class Workload(_StrictRequest):
     """The size of a typical task. Costs depend on it: a 100,000-token
-    document costs about 200 times as much to read as the default."""
+    document costs about 200 times as much to read as the default. Every
+    charge with a published price is counted; one the task needs with no
+    price on file makes the cost unknown. Image, video and file inputs and
+    image or video outputs aren't costed: their size in tokens isn't
+    published per model."""
 
     avg_input_tokens: int = Field(default=500, ge=1)
     avg_output_tokens: int = Field(default=300, ge=1)
+    avg_reasoning_tokens: int = Field(
+        default=0, ge=0, description="hidden reasoning tokens per task, billed on top of the output",
+    )
+    cached_input_share: float = Field(
+        default=0, ge=0, le=1, description="share of input tokens read from the provider's prompt cache, e.g. a repeated system prompt",
+    )
+    avg_audio_input_tokens: int = Field(default=0, ge=0, description="audio sent per task, in the model's audio tokens")
+    avg_audio_output_tokens: int = Field(default=0, ge=0, description="audio produced per task, in the model's audio tokens")
+    requests_per_task: int = Field(
+        default=1, ge=1, description="model calls per task: a per-request fee applies to each, and tokens are spread over them",
+    )
+    web_searches_per_task: int = Field(default=0, ge=0)
 
 
 class DimensionWeightIn(_StrictRequest):
@@ -165,6 +181,8 @@ class Recommendation(BaseModel):
     provider_name: str
     model_name: str
     est_cost_per_1k_tasks_usd: float | None = None
+    cost_breakdown: dict[str, float] | None = None  # per 1,000 tasks, by charge
+    long_context_tier: int | None = None  # the prompt size over which the prices used apply, when a tier applied
     quality: QualityEstimate
     why: list[str]
     unverified_constraints: list[str] = Field(

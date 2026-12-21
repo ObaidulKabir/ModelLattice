@@ -34,9 +34,15 @@ from app.models.types import (
 )
 from app.schemas.recommend import Constraints, Workload
 from app.services.cost import (
+    CostEstimate,
+    PriceBook,
     cost_from_prices,
-    endpoint_prices,
+    endpoint_price_books,
+    estimate_task_cost,
     get_current_prices,
+    per_request_tokens,
+    price_book,
+    uncosted_modalities,
 )
 from app.services.ranking import (
     COST_KEY,
@@ -167,6 +173,8 @@ class Candidate:
     quality_evidence_id: uuid.UUID | None = None
     p95_latency_ms: float | None = None
     latency_evidence_id: uuid.UUID | None = None
+    cost_breakdown: dict[str, float] | None = None
+    long_context_tier: int | None = None
 
 
 def resolve_quality(
@@ -273,7 +281,7 @@ def _check_hard_constraints(
         elif missing := sorted(set(wanted) - set(known)):
             return f"{name}: no {', '.join(missing)} (has {', '.join(sorted(known))})", []
 
-    task_tokens = workload.avg_input_tokens + workload.avg_output_tokens if workload else 0
+    task_tokens = math.ceil(sum(per_request_tokens(workload))) if workload else 0  # one request must fit
     if context_tokens is None:
         if constraints.min_context_tokens is not None:
             unverified.append("min_context_tokens")
@@ -287,6 +295,10 @@ def _check_hard_constraints(
             unverified.append("max_cost_per_1k_tasks_usd")
         elif cost_per_1k > constraints.max_cost_per_1k_tasks_usd:
             return f"cost ${cost_per_1k:.2f} per 1k tasks exceeds ceiling ${constraints.max_cost_per_1k_tasks_usd:.2f}", []
+        elif uncosted_modalities(constraints.input_modalities, constraints.output_modalities, workload):
+            # The cost leaves part of the task out, so under the ceiling
+            # isn't proven (over it would have been).
+            unverified.append("max_cost_per_1k_tasks_usd")
 
     if constraints.min_quantization_bits is not None:
         quantization = endpoint.quantization if endpoint is not None else None
@@ -374,6 +386,7 @@ class EndpointOption:
     context_tokens: float | None
     unverified: list[str]
     pricing_evidence_id: uuid.UUID | None = None
+    estimate: CostEstimate | None = None
 
     def as_dict(self) -> dict:
         d = self.deployment
@@ -406,6 +419,7 @@ class Screened:
     endpoints: list[EndpointOption] = dataclasses.field(default_factory=list)  # best first; empty = no endpoint data
     pricing_evidence_id: uuid.UUID | None = None
     latency_measurement: Measurement | None = None  # the row p95_latency_ms came from
+    cost: CostEstimate | None = None  # how cost_per_1k was reached
 
     @property
     def routes(self) -> list[str]:
@@ -466,7 +480,6 @@ def screen_offerings(
     both refuse and flag exactly the same things."""
     exclude_offering_ids = exclude_offering_ids or set()
     assumed = workload or Workload()
-    tokens = (assumed.avg_input_tokens, assumed.avg_output_tokens)
 
     offerings = (
         db.execute(
@@ -487,7 +500,7 @@ def screen_offerings(
         target = measurements_by_offering if m.subject_type == SubjectType.OFFERING.value else measurements_by_model
         target.setdefault(m.subject_id, []).append(m)
     routable = {o.id: routable_endpoints(o) for o in offerings}
-    prices_by_endpoint = endpoint_prices(db, [d.id for ds in routable.values() for d in ds])
+    books_by_endpoint = endpoint_price_books(db, [d.id for ds in routable.values() for d in ds])
 
     screened: list[Screened] = []
     excluded: list[Exclusion] = []
@@ -496,9 +509,10 @@ def screen_offerings(
             continue
         provider_name = offering.provider.name
         model_name = offering.model.canonical_name
-        own_prices = get_current_prices(db, offering.id)
-        cost_per_1k, pricing_age_hours = cost_from_prices(own_prices, *tokens)
-        pricing_evidence_id = _price_evidence(own_prices)
+        own_book = price_book(db, offering.id)
+        cost = estimate_task_cost(own_book, assumed)
+        cost_per_1k, pricing_age_hours = cost.per_1k_tasks_usd, cost.pricing_age_hours
+        pricing_evidence_id = _price_evidence(own_book.base)
 
         o_measurements = measurements_by_offering.get(offering.id, [])
         latency_m = _latest_measurement(o_measurements, "p95_latency_ms", task_profile)
@@ -512,8 +526,9 @@ def screen_offerings(
             # the offering qualifies through the ones that pass.
             reasons = []
             for d in routable[offering.id]:
-                ep_prices = prices_by_endpoint.get(d.id, {})
-                ep_cost, ep_age = cost_from_prices(ep_prices, *tokens)
+                ep_book = books_by_endpoint.get(d.id, PriceBook({}))
+                ep_estimate = estimate_task_cost(ep_book, assumed)
+                ep_cost, ep_age = ep_estimate.per_1k_tasks_usd, ep_estimate.pricing_age_hours
                 ep_context = d.context_tokens or context_tokens
                 ep_reason, ep_unverified = _check_hard_constraints(
                     offering, constraints, workload, ep_cost, p95_latency_ms, ep_context,
@@ -522,13 +537,15 @@ def screen_offerings(
                 if ep_reason:
                     reasons.append(ep_reason)
                 else:
-                    options.append(EndpointOption(d, ep_cost, ep_age, ep_context, ep_unverified, _price_evidence(ep_prices)))
+                    options.append(EndpointOption(
+                        d, ep_cost, ep_age, ep_context, ep_unverified, _price_evidence(ep_book.base), ep_estimate,
+                    ))
             options.sort(key=lambda e: (len(e.unverified), e.cost_per_1k if e.cost_per_1k is not None else math.inf, e.deployment.route))
             if options:
                 best = options[0]
                 reason, unverified = None, best.unverified
                 cost_per_1k, pricing_age_hours, context_tokens = best.cost_per_1k, best.pricing_age_hours, best.context_tokens
-                pricing_evidence_id = best.pricing_evidence_id
+                pricing_evidence_id, cost = best.pricing_evidence_id, best.estimate
             else:
                 reason, unverified = _endpoint_exclusion(reasons), []
         else:
@@ -551,6 +568,7 @@ def screen_offerings(
             p95_latency_ms, context_tokens, unverified, free,
             model_measurements=measurements_by_model.get(offering.model_id, []), endpoints=options,
             pricing_evidence_id=pricing_evidence_id, latency_measurement=latency_m if p95_latency_ms is not None else None,
+            cost=cost,
         ))
     return screened, excluded
 
@@ -558,6 +576,21 @@ def screen_offerings(
 def _price_evidence(prices: dict) -> uuid.UUID | None:
     row = prices.get(PriceType.INPUT_TOKEN.value) or prices.get(PriceType.OUTPUT_TOKEN.value)
     return row.source_evidence_id if row else None
+
+
+def cost_notes(cost: CostEstimate | None, constraints: Constraints, workload: Workload | None) -> list[str]:
+    """How the cost was reached, beyond input and output tokens: the
+    long-context tier, prices assumed, what is missing or left out."""
+    notes = []
+    if cost is not None:
+        if cost.per_1k_tasks_usd is None and cost.missing != ["input and output token prices"]:
+            notes.append(f"cost: unknown, no {', '.join(cost.missing)} on file")
+        if cost.long_context_tier is not None:
+            notes.append(f"long-context prices: each request's prompt is over {cost.long_context_tier:,} tokens")
+        notes += cost.notes
+    if left_out := uncosted_modalities(constraints.input_modalities, constraints.output_modalities, workload or Workload()):
+        notes.append(f"cost leaves out {', '.join(left_out)}: how many tokens they take isn't published per model")
+    return notes
 
 
 def latency_note(m: Measurement) -> str:
@@ -618,6 +651,7 @@ def build_recommendation(
             why.append(endpoint_note(s.endpoints))
         if s.latency_measurement is not None:
             why.append(latency_note(s.latency_measurement))
+        why += cost_notes(s.cost, constraints, workload)
         if same_model is not None:
             why.append(same_model_note(same_model))
         if q.measurement_id is not None:
@@ -662,6 +696,8 @@ def build_recommendation(
                 quality_evidence_id=q.evidence_id,
                 p95_latency_ms=s.p95_latency_ms,
                 latency_evidence_id=s.latency_measurement.evidence_id if s.latency_measurement is not None else None,
+                cost_breakdown=s.cost.breakdown if s.cost is not None and s.cost.per_1k_tasks_usd is not None else None,
+                long_context_tier=s.cost.long_context_tier if s.cost is not None else None,
             )
         )
 
