@@ -94,6 +94,19 @@ REGIONAL_SERVICES: dict[str, RegionalService] = {
 }
 
 
+# What OpenRouter calls a provider's own API when it lists that API among a
+# model's endpoints. A direct offering (the provider's own API, from the
+# pricing readers) has no endpoint list of its own, so the features OpenRouter
+# lists for that endpoint are the evidence of what it supports. Google's
+# pricing reader covers AI Studio (the Gemini API); the endpoint OpenRouter
+# names "Google" is Vertex AI, a different service.
+OWN_API_HOST_ON_OPENROUTER: dict[str, str] = {
+    "OpenAI": "OpenAI",
+    "Anthropic": "Anthropic",
+    "Google": "Google AI Studio",
+}
+
+
 # Hosts whose API lets a caller choose which of a listing's endpoints serves
 # a request: what to add to the request body. OpenRouter documents an
 # endpoint's tag as a valid `provider.order` entry; without fallbacks the

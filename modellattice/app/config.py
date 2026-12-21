@@ -8,6 +8,8 @@ from functools import lru_cache
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+EXAMPLE_WRITE_KEY = "dev-local-key"  # the value in .env.example, public in this repository
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -16,7 +18,10 @@ class Settings(BaseSettings):
     environment: str = "development"
     eval_weekly_budget_usd: float = 250.0
     eval_max_run_budget_usd: float = 2.0
-    api_write_keys: str = "dev-local-key"
+    # Comma-separated keys allowed to call write endpoints (/v1/feedback).
+    # No default: until one is set, writes are refused. The example key in
+    # .env.example is accepted only when ENVIRONMENT=development.
+    api_write_keys: str = ""
 
     # Dedicated to ModelLattice's own evaluation runner only - deliberately
     # NOT reusing any OPENAI_API_KEY/other key already present in a shared
@@ -56,7 +61,10 @@ class Settings(BaseSettings):
 
     @property
     def write_keys(self) -> set[str]:
-        return {k.strip() for k in self.api_write_keys.split(",") if k.strip()}
+        keys = {k.strip() for k in self.api_write_keys.split(",") if k.strip()}
+        if self.environment != "development":
+            keys.discard(EXAMPLE_WRITE_KEY)
+        return keys
 
 
 @lru_cache

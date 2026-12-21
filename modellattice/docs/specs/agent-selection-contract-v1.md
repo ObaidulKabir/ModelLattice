@@ -156,6 +156,15 @@ Every piece of evidence has one of four origins:
    is an endpoint that doesn't publish them. A quantization name ModelLattice
    doesn't know is treated as unpublished, never guessed.
 
+   **A provider's own API.** An offering read from a provider's own pricing
+   page (OpenAI, Anthropic, Google's Gemini API) has no endpoint list of its
+   own. A feature it doesn't state is taken from OpenRouter's listing of
+   that provider's own API among the same model's endpoints (OpenRouter
+   names Google's Gemini API "Google AI Studio"; its "Google" endpoint is
+   Vertex AI, a different service), only when every such endpoint agrees.
+   The offering's own facts always win. `why` and the capability's
+   `evidence` and `source` say the feature came from that endpoint.
+
    **Latency** is the p95 of ModelLattice's own evaluation calls that got a
    response, over the last 30 days, with at least 20 calls; fewer is
    unknown. It is measured per task profile, and over all calls for a
@@ -296,6 +305,12 @@ with `GET /v1/evidence/{id}`.
   `requirements.domains` now accepts the eight domains above (before, every
   value was refused), the capability list gained `domains` entries, and
   `capability_list_version` is 2.
+- **2026-12-21, fixes.** A request needing a feature (such as
+  `tool_calling`) and `no_training_on_inputs` together could not be met:
+  the feature was known only for OpenRouter listings and the training
+  policy only for providers' own APIs. A provider's own API now takes the
+  feature from OpenRouter's listing of that API (see Endpoints above). No
+  field changed.
 
 ## Not in version 1
 

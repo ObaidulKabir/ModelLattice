@@ -221,15 +221,23 @@ def compare_offerings(
 
 
 @router.get("/alternatives/{offering_id}")
-def alternatives(offering_id: uuid.UUID, db: Session = Depends(get_db)):
+def alternatives(
+    offering_id: uuid.UUID,
+    task_profile: str | None = Query(default=None, description="score quality on this task; every alternative also lists `quality_by_task`"),
+    db: Session = Depends(get_db),
+):
     """Substitutes, tier up/down and lineage relationships for an offering
     (v0.1 Section 6; v0.2 Section 5.2). See app/services/alternatives.py
     for the bidirectional-traversal logic (v0.1 Section 6.3), shared with
     the MCP get_alternatives tool."""
+    try:
+        validate_task_profile(task_profile)
+    except UnknownTaskProfile as e:
+        raise HTTPException(status_code=422, detail=str(e))
     offering = db.get(Offering, offering_id)
     if offering is None:
         raise HTTPException(status_code=404, detail="offering not found")
-    return {"offering_id": offering_id, "alternatives": find_alternatives(db, offering)}
+    return {"offering_id": offering_id, "task_profile": task_profile, "alternatives": find_alternatives(db, offering, task_profile)}
 
 
 @router.post("/estimate-cost")

@@ -403,12 +403,18 @@ def estimate_cost(offering_id: str, avg_input_tokens: int = 500, avg_output_toke
 
 
 @mcp.tool()
-def get_alternatives(offering_id: str) -> dict:
+def get_alternatives(offering_id: str, task_profile: str | None = None) -> dict:
     """Find fallback, upgrade, downgrade or lateral substitute offerings
     for a given offering, via the relationship graph (UMRG v0). Traverses
     both directions of a relationship edge (v0.1 Section 6.3) - shares
     app/services/alternatives.py with GET /v1/alternatives, so both
-    surfaces behave identically."""
+    surfaces behave identically. Each alternative lists its cost and
+    `quality_by_task` (every task it has a quality score for); pass
+    `task_profile` to also get `quality_score` for that one task."""
+    try:
+        validate_task_profile(task_profile)
+    except UnknownTaskProfile as e:
+        return {"error": str(e)}
     db = SessionLocal()
     try:
         from app.models.catalog import Offering
@@ -417,7 +423,7 @@ def get_alternatives(offering_id: str) -> dict:
         offering = db.get(Offering, uuid.UUID(offering_id))
         if offering is None:
             return {"offering_id": offering_id, "error": "offering not found"}
-        alts = find_alternatives(db, offering)
+        alts = find_alternatives(db, offering, task_profile)
         return {
             "offering_id": offering_id,
             "alternatives": [
@@ -428,6 +434,9 @@ def get_alternatives(offering_id: str) -> dict:
                     "target_offering_id": str(a["target_offering_id"]) if a["target_offering_id"] else None,
                     "provider_name": a["target"]["provider_name"] if a["target"] else None,
                     "model_name": a["target"]["model_name"] if a["target"] else None,
+                    "est_cost_per_1k_tasks_usd": a["target"]["est_cost_per_1k_tasks_usd"] if a["target"] else None,
+                    "quality_score": a["target"]["quality_score"] if a["target"] else None,
+                    "quality_by_task": a["target"]["quality_by_task"] if a["target"] else {},
                     "profile": a["profile"],
                 }
                 for a in alts

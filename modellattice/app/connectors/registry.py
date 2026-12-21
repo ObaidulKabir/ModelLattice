@@ -153,6 +153,13 @@ def run_connector(name: str) -> ConnectorRunResult:
         db.add(evidence)
         db.flush()
         summary = cfg["ingest"](db, items, evidence)
+        if isinstance(summary, dict) and summary.get("error"):
+            # The reader wrote nothing it could stand behind (the statement it
+            # looks for is gone from the page, or what it attaches to isn't on
+            # file yet). That is a failed run: "ok" would hide it, and the facts
+            # it keeps current would go stale with nobody told.
+            db.rollback()
+            return ConnectorRunResult(name=name, ok=False, summary=summary, error=summary["error"])
         return ConnectorRunResult(name=name, ok=True, summary=summary)
     except Exception as e:
         db.rollback()

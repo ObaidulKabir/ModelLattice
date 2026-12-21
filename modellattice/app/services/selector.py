@@ -35,6 +35,7 @@ from app.capabilities import (
 )
 from app.connection_registry import connection_for
 from app.connectors.base import SOURCE_CURRENT_DAYS
+from app.models.catalog import Deployment
 from app.models.decision import RecommendationLog
 from app.models.measurement import Measurement
 from app.models.types import MeasurementStatus, SubjectType
@@ -64,6 +65,7 @@ from app.services.recommender import (
     cost_notes,
     endpoint_note,
     latency_note,
+    own_api_note,
     same_model_evaluations,
     screen_offerings,
 )
@@ -242,6 +244,13 @@ def _third_party_evidence(cap: Capability, row: Measurement | None) -> str:
     return cap.attribute_key
 
 
+def _endpoint_freshness(d: Deployment, now: dt.datetime) -> str:
+    at = _utc(d.last_verified_at or d.created_at)
+    if at is None:
+        return "unknown"
+    return "current" if now - at <= dt.timedelta(days=SOURCE_CURRENT_DAYS) else "outdated"
+
+
 def _usable(row: Measurement | None) -> bool:
     raw = (row.value or {}).get("raw") if row is not None else None
     return row is not None and row.status == MeasurementStatus.SUPPORTED.value and isinstance(raw, (int, float))
@@ -262,12 +271,26 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
 
     # Evidence per candidate. Sources are looked up once, at the end.
     evidence: dict[uuid.UUID, list[tuple[Capability, Measurement | None, CapabilityEvidence]]] = {}
+    borrowed: list[tuple[CapabilityEvidence, Deployment]] = []
     for s in screened:
         items = []
         for cap in requested:
             if cap.kind == "required":
                 # Screening confirmed the feature; this row (if any) says who declared it and when.
                 row = latest_measurement(s.measurements, cap.feature_attribute, None)
+                endpoint = s.feature_sources.get(cap.feature)
+                if row is None and endpoint is not None:
+                    # Confirmed by OpenRouter's listing of the provider's own API.
+                    ev = CapabilityEvidence(
+                        capability=cap.id, status="supported", value=True, origin=cap.origin.value,
+                        evidence=f"api_features.{cap.feature}: as OpenRouter lists {endpoint.host_name}'s own API "
+                                 f"for this model (endpoint {endpoint.route})",
+                        observed_at=endpoint.created_at, last_verified_at=endpoint.last_verified_at or endpoint.created_at,
+                        freshness=_endpoint_freshness(endpoint, now),
+                    )
+                    items.append((cap, None, ev))
+                    borrowed.append((ev, endpoint))
+                    continue
                 items.append((cap, row, CapabilityEvidence(
                     capability=cap.id, status="supported", value=True, origin=cap.origin.value,
                     evidence=f"api_features.{cap.feature}",
@@ -329,7 +352,11 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
         *(row.evidence_id for items in evidence.values() for _, row, _ in items if row is not None),
         *(s.pricing_evidence_id for s in screened),
         *(s.latency_measurement.evidence_id for s in screened if s.latency_measurement is not None),
+        *(d.source_evidence_id for _, d in borrowed),
     ])
+    for ev, d in borrowed:
+        if (src := sources.get(d.source_evidence_id)) is not None:
+            ev.source, ev.origin = src, ORIGIN_OF_EVIDENCE_TYPE.get(src.type, Origin.PROVIDER_DECLARED).value
     for items in evidence.values():
         for cap, row, ev in items:
             src = sources.get(row.evidence_id) if row is not None else None
@@ -425,6 +452,8 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 why.append(f"{cap.id}: evidence is outdated (last confirmed {ev.last_verified_at:%Y-%m-%d})")
         if s.endpoints:
             why.append(endpoint_note(s.endpoints))
+        if note := own_api_note(s.feature_sources, constraints.requires):
+            why.append(note)
         if s.latency_measurement is not None:
             why.append(latency_note(s.latency_measurement))
         if s.cost_per_1k is None:

@@ -979,7 +979,10 @@ Google's page, OpenAI and Anthropic don't publish a per-model training
 policy - so a found statement is applied identically to every
 provider-direct Offering already in the catalog. If the expected
 sentence isn't found (a wording change, a page restructure), nothing is
-written; absence is never read as the opposite claim. Verified against
+written and the run is reported as failed (`ok: false` with the reason), so
+the scheduler's log says the statement is gone; absence is never read as
+the opposite claim. A reader whose offerings aren't on file yet fails the
+same way. Verified against
 the real live pages (not just the test fixtures) in this session: both
 currently resolve to `no_training_on_inputs = True`. Run against the
 real local catalog: 16 OpenAI-direct and 15 Anthropic-direct offerings
@@ -1164,8 +1167,22 @@ evaluations and where each was measured, its offerings),
 
 Other endpoints: `GET /v1/models`, `GET /v1/offerings`, `GET /v1/compare`,
 `GET /v1/alternatives/{offering_id}`, `POST /v1/estimate-cost`,
-`POST /v1/feedback` (requires header `X-API-Key: dev-local-key`, see
-`.env.example`).
+`POST /v1/feedback`.
+
+- **Alternatives** give each target's cost and `quality_by_task`: every
+  task it has a quality score for, with `scope` (`this_offering`, or
+  `same_model` when the score was measured through another offering of
+  the same model). Pass `?task_profile=` to also get `quality_score` for
+  that one task. Quality is measured per task, so without one
+  `quality_score` is null. The MCP `get_alternatives` tool takes the same
+  `task_profile`.
+- **Feedback** needs an `X-API-Key` header holding one of the keys in
+  `API_WRITE_KEYS`. The server has no default key: until one is set, writes
+  get 503. The example key in `.env.example` is accepted only with
+  `ENVIRONMENT=development`.
+- **Policies.** `cost_first` and `quality_first` put every candidate with
+  both cost and quality first. The rest follow, in the same policy's order
+  (cheapest, or best quality, first), with missing values last.
 
 ## Design decisions carried over from the concept doc
 
