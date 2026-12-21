@@ -1073,7 +1073,9 @@ Limits you can set in `constraints`: `max_cost_per_1k_tasks_usd`,
 `max_p95_latency_ms`, `min_context_tokens`, `input_modalities` (`text`,
 `image`, `audio`, `video`, or `file` for documents such as PDF),
 `output_modalities`, `data_residency`, `no_training_on_inputs`, `requires`
-(`tool_calling`, `json_schema_output`) and `excluded_providers`.
+(`tool_calling`, `json_schema_output`), `excluded_providers`, and per
+endpoint `min_uptime_percent` (over the last day) and
+`min_quantization_bits` (`4`, `6`, `8`, `16` or `32`).
 
 - **Nothing is ignored.** An unknown field, feature, modality or policy is
   a 422 that names it. The MCP tools refuse unknown arguments the same way.
@@ -1112,6 +1114,24 @@ To follow a fact back: `GET /v1/models/{id}` (scores about the model, its
 evaluations and where each was measured, its offerings),
 `GET /v1/offerings/{id}` (prices, facts, endpoints with their prices) and
 `GET /v1/evidence/{id}`. MCP: `get_model`, `get_offering`, `get_evidence`.
+
+### Connection health
+
+- **Uptime** is OpenRouter's published share of successful requests per
+  endpoint over the last day, read on every connector run
+  (`endpoints[].uptime_1d_percent`, `uptime_checked_at`). Only the day's
+  figure is kept: the 5- and 30-minute ones would be hours old whenever they
+  were read.
+- **Latency** (`p95_latency_ms`, with `latency_source`) is the p95 of
+  ModelLattice's own evaluation calls that got a response over the last 30
+  days, per task profile and over all calls, with at least 20 calls
+  (`app/monitoring/latency.py`, run after each scheduled refresh). Fewer is
+  unknown, and a figure whose calls have aged out is withdrawn. Before this,
+  nothing measured latency, so every latency limit came back unchecked.
+  Calls use the host's default routing. Latency reported through
+  `/v1/feedback` isn't used: its `consent` field has no defined meaning yet.
+- **Quantization** limits use bits (`8` accepts fp8, int8 and 16-bit). A
+  quantization name ModelLattice doesn't know counts as unpublished.
 
 Other endpoints: `GET /v1/models`, `GET /v1/offerings`, `GET /v1/compare`,
 `GET /v1/alternatives/{offering_id}`, `POST /v1/estimate-cost`,

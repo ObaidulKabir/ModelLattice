@@ -87,6 +87,11 @@ def _to_int(value) -> int | None:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
 
+def _percent(value) -> float | None:
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 100
+    return float(value) if ok else None
+
+
 def parse_endpoints(payload: dict) -> list[RawEndpoint] | None:
     """One listing's endpoints, or None if the response isn't the expected
     shape (then the endpoints on file are kept, not retired)."""
@@ -114,6 +119,9 @@ def parse_endpoints(payload: dict) -> list[RawEndpoint] | None:
             supports_json_schema_output=bool({"response_format", "structured_outputs"} & params),
             price_input_per_token_usd=_to_float(pricing.get("prompt")),
             price_output_per_token_usd=_to_float(pricing.get("completion")),
+            # Only the day's figure is kept: the connector runs every few hours,
+            # so the 5- and 30-minute ones would be stale whenever they're read.
+            uptime_1d=_percent(e.get("uptime_last_1d")),
         )
     return list(out.values())
 

@@ -43,11 +43,13 @@ with the evidence, cost, trade-offs and connection for each choice.
 | `requirements.capabilities` | Ids from the capability list below. |
 | `requirements.domains` | Knowledge domains. None has evidence yet, so any value is refused. |
 | `constraints.max_cost_per_task_usd` | Highest acceptable cost of one task of the stated size. |
-| `constraints.max_p95_latency_ms` | Highest acceptable p95 latency. |
+| `constraints.max_p95_latency_ms` | Highest acceptable p95 latency, as ModelLattice measured it on its own evaluation calls. |
 | `constraints.min_context_tokens` | Smallest acceptable context window. |
 | `constraints.data_residency` | `EU`, `US` and/or `APAC`. |
 | `constraints.no_training_on_inputs` | The provider must confirm it doesn't train on your inputs. |
 | `constraints.excluded_providers` | Providers to leave out. |
+| `constraints.min_uptime_percent` | Per endpoint: the lowest acceptable share of requests that succeeded over the last day, as the host last published it. |
+| `constraints.min_quantization_bits` | Per endpoint: `4`, `6`, `8`, `16` or `32`. `8` accepts fp8, int8 and 16-bit; `16` accepts fp16, bf16 and fp32. |
 | `constraints.require_capability_evidence` | Exclude candidates with no evidence for a requested graded capability. Off by default. |
 | `workload.avg_input_tokens`, `avg_output_tokens` | Size of a typical task (default 500 and 300). Used for every cost, and the context window must hold it. |
 | `preferences.quality`, `cost`, `latency` | Relative weights of the objectives (default 1, 1, 0). At least one must be above 0. |
@@ -111,7 +113,16 @@ Every piece of evidence has one of four origins:
    checked on its own and the offering qualifies through the endpoints that
    pass. Only endpoints still listed, with the normal status, are used; when
    a listing has standard-tier endpoints, the flex and priority tiers are left
-   out. An offering whose endpoints all fail is excluded with
+   out. Uptime and quantization are known only per endpoint, so without
+   endpoint data those two limits are listed in `unverified_constraints`, as
+   is an endpoint that doesn't publish them. A quantization name ModelLattice
+   doesn't know is treated as unpublished, never guessed.
+
+   **Latency** is the p95 of ModelLattice's own evaluation calls that got a
+   response, over the last 30 days, with at least 20 calls; fewer is
+   unknown. It is measured per task profile, and over all calls for a
+   request without one (as here). Calls use the host's default routing, so
+   for a listing served by several endpoints it is a mix of them. An offering whose endpoints all fail is excluded with
    `no endpoint meets the request` and a count per reason.
 3. **Gather evidence** for each candidate and capability:
    - a third-party score (for example an Artificial Analysis index) is a
@@ -181,11 +192,12 @@ Each candidate has:
   - `same_model_evaluation`: where it was measured, when `scope` is
     `same_model`.
 - **Operations:** `cost` (per task and per 1,000 tasks, price age),
-  `pricing_source`, `p95_latency_ms` and `context_tokens`.
+  `pricing_source`, `p95_latency_ms`, `latency_source` and `context_tokens`.
 - **Endpoints:** `endpoints[]`, the qualifying endpoints, cheapest first:
   route, host, quantization, service tier, context, output limit, cost per
-  1,000 tasks, price age and unverified limits. Empty when ModelLattice has
-  no endpoint data for the offering.
+  1,000 tasks, price age, `uptime_1d_percent` with `uptime_checked_at`, and
+  unverified limits. Empty when ModelLattice has no endpoint data for the
+  offering.
 - **Explanation:** `unverified_constraints`, `is_free_variant` and `why`.
 - **Connection:** `connection`, to call the provider directly with your own
   key. ModelLattice never makes the call.
@@ -222,6 +234,10 @@ with `GET /v1/evidence/{id}`.
   shown but not ranked on. The rule above says that needs version 2; it was
   made in version 1 because version 1 had only just been published and no
   client depended on the old rule. From here on the versioning rule holds.
+- **2026-12-21, later.** Connection health, all additive:
+  `constraints.min_uptime_percent`, `constraints.min_quantization_bits`,
+  `latency_source`, and `uptime_1d_percent` and `uptime_checked_at` on each
+  endpoint. `p95_latency_ms` now has values: before, nothing measured it.
 
 ## Not in version 1
 
@@ -229,7 +245,10 @@ These come in the next steps of the plan:
 
 - domain evaluations;
 - more modalities;
-- connection health (OpenRouter doesn't publish per-endpoint latency
-  publicly, so `endpoints[]` carries none yet).
+- live connection health. Uptime is the host's daily figure, read every 6
+  hours, and latency comes from ModelLattice's evaluation calls only.
+  OpenRouter doesn't publish per-endpoint latency, and latency that clients
+  report through `/v1/feedback` isn't used until its consent flags are
+  defined.
 
 A managed gateway that makes the calls itself stays out of scope.

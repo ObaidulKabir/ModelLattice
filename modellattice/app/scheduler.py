@@ -19,6 +19,7 @@ import logging
 from app.config import get_settings
 from app.connectors.registry import run_all_connectors
 from app.db import SessionLocal
+from app.monitoring.latency import refresh_latency
 from app.relationships.infer import (
     infer_naming_convention_tiers,
     infer_substitution_from_evidence,
@@ -67,11 +68,28 @@ def refresh_relationships_job() -> None:
         db.close()
 
 
+def refresh_latency_job() -> None:
+    """p95 latency from ModelLattice's own evaluation calls
+    (app/monitoring/latency.py), so latency limits can be checked."""
+    db = SessionLocal()
+    try:
+        s = refresh_latency(db)
+        logger.info(
+            "latency: written=%d reconfirmed=%d withdrawn=%d too_few_calls=%d",
+            s.written, s.reconfirmed, s.withdrawn, s.too_few_calls,
+        )
+    except Exception:
+        logger.exception("latency refresh failed")
+    finally:
+        db.close()
+
+
 def refresh_all_job() -> None:
     """The one scheduled job: connectors, then relationships, in that
-    order, since new models/prices can complete a tier family."""
+    order, since new models/prices can complete a tier family; then latency."""
     refresh_connectors_job()
     refresh_relationships_job()
+    refresh_latency_job()
 
 
 def poll_eval_jobs_job() -> None:

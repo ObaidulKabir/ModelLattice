@@ -148,6 +148,8 @@ def recommend_model(
     excluded_providers: list[str] | None = None,
     avg_input_tokens: int | None = None,
     avg_output_tokens: int | None = None,
+    min_uptime_percent: float | None = None,
+    min_quantization_bits: int | None = None,
 ) -> dict:
     """Get a ranked, explainable model recommendation for a task, under
     the given constraints. State every hard limit you have: an argument or
@@ -193,6 +195,7 @@ def recommend_model(
                 "output_modalities": output_modalities or [], "data_residency": data_residency,
                 "no_training_on_inputs": no_training_on_inputs or None, "requires": requires or [],
                 "excluded_providers": excluded_providers or [],
+                "min_uptime_percent": min_uptime_percent, "min_quantization_bits": min_quantization_bits,
             },
         )
     except UnknownTaskProfile as e:
@@ -231,7 +234,9 @@ def recommend_model(
         db.refresh(log)
         sources = sources_by_id(db, [
             evidence_id for c in result.candidates
-            for evidence_id in (c.quality_evidence_id, c.pricing_evidence_id, *(s.evidence_id for s in c.capability_scores))
+            for evidence_id in (
+            c.quality_evidence_id, c.pricing_evidence_id, c.latency_evidence_id, *(s.evidence_id for s in c.capability_scores),
+        )
         ])
 
         def _source(evidence_id):
@@ -264,6 +269,8 @@ def recommend_model(
                     "evidence": c.evidence,
                     "connection": c.connection,
                     "pricing_source": _source(c.pricing_evidence_id),
+                    "p95_latency_ms": c.p95_latency_ms,
+                    "latency_source": _source(c.latency_evidence_id),
                     "endpoints": [_plain(e.as_dict()) for e in c.endpoints],
                     "capability_scores": [
                         {**_plain({k: v for k, v in dataclasses.asdict(s).items() if k != "evidence_id"}), "source": _source(s.evidence_id)}
@@ -538,6 +545,8 @@ def select_models(
     latency_weight: float = 0.0,
     include_free_variants: bool = False,
     limit: int = 10,
+    min_uptime_percent: float | None = None,
+    min_quantization_bits: int | None = None,
 ) -> dict:
     """Choose a model and provider for a job (selection contract v1, the same
     as POST /v1/select). Describe what you will send (`input_modalities`,
@@ -561,6 +570,7 @@ def select_models(
                 "min_context_tokens": min_context_tokens, "data_residency": data_residency,
                 "no_training_on_inputs": no_training_on_inputs, "excluded_providers": excluded_providers or [],
                 "require_capability_evidence": require_capability_evidence,
+                "min_uptime_percent": min_uptime_percent, "min_quantization_bits": min_quantization_bits,
             },
             workload={"avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens},
             preferences={"quality": quality_weight, "cost": cost_weight, "latency": latency_weight},

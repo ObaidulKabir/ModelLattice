@@ -19,6 +19,7 @@ from app.schemas.recommend import (
     Exclusion,
     InputModality,
     OutputModality,
+    QuantizationBits,
     SameModelEvaluation,
     Workload,
     _StrictRequest,
@@ -66,6 +67,13 @@ class SelectConstraints(_StrictRequest):
     data_residency: list[Residency] | None = None
     no_training_on_inputs: bool = False
     excluded_providers: list[str] = Field(default_factory=list)
+    min_uptime_percent: float | None = Field(
+        default=None, ge=0, le=100,
+        description="per endpoint: share of requests that succeeded over the last day, as the host last published it",
+    )
+    min_quantization_bits: QuantizationBits | None = Field(
+        default=None, description="per endpoint: e.g. 8 accepts fp8, int8 and 16-bit; 16 accepts only fp16, bf16 and fp32",
+    )
     require_capability_evidence: bool = Field(
         default=False, description="exclude candidates with no evidence for a requested graded capability",
     )
@@ -156,6 +164,7 @@ class SelectCandidate(BaseModel):
     why: list[str]
     connection: ConnectionOut | None = None
     pricing_source: SourceOut | None = None
+    latency_source: SourceOut | None = None
     endpoints: list[EndpointOut] = Field(
         default_factory=list,
         description="the offering's endpoints that meet the request, best first; cost and context are the first one's",

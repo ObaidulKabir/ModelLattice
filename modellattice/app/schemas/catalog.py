@@ -106,6 +106,7 @@ class EndpointDetail(BaseModel):
     features: dict | None = None
     input_per_1m_usd: float | None = None
     output_per_1m_usd: float | None = None
+    uptime_1d_percent: float | None = None  # as of last_verified_at; null = not published
     last_verified_at: dt.datetime | None = None
     source: SourceOut | None = None
 

@@ -208,7 +208,7 @@ def test_the_cheapest_endpoint_that_meets_the_request_is_used(client, listed):
     assert [e["route"] for e in tools["endpoints"]] == ["middle/fp8", "pricey/bf16"]
     assert tools["est_cost_per_1k_tasks_usd"] == pytest.approx(0.55)
     assert tools["connection"]["request_options"] == {"provider": {"order": ["middle/fp8", "pricey/bf16"], "allow_fallbacks": False}}
-    assert any("served by endpoint middle/fp8 (Middle, quantization fp8)" in w for w in tools["why"])
+    assert any("served by endpoint middle/fp8 (Middle, quantization fp8, uptime not published)" in w for w in tools["why"])
     assert tools["pricing_source"]["uri"].endswith("/acme/open-one/endpoints")
 
 
