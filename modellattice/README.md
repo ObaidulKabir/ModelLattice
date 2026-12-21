@@ -1029,6 +1029,33 @@ the seed data it excludes the three ineligible offerings with specific
 reasons (cost, residency, missing feature) and returns the one eligible
 offering, ranked, with cost, quality and evidence links.
 
+### Choosing a model: the selection contract
+
+`POST /v1/select` (MCP: `select_models`) is the contract agents should use.
+It is specified in `docs/specs/agent-selection-contract-v1.md`. Describe the
+job instead of naming one evaluation:
+
+```bash
+curl -s -X POST http://127.0.0.1:8008/v1/select \
+  -H "Content-Type: application/json" \
+  -d '{
+    "task": "Extract fields from scanned invoices",
+    "requirements": {"input_modalities": ["text", "image", "file"],
+                     "capabilities": ["information_extraction", "structured_output"]},
+    "constraints": {"max_cost_per_task_usd": 0.05, "min_context_tokens": 32000},
+    "workload": {"avg_input_tokens": 6000, "avg_output_tokens": 400},
+    "preferences": {"quality": 2, "cost": 1}
+  }'
+```
+
+The answer has ranked model and provider pairs. Each comes with the evidence
+for every requested capability (origin, source, dates, freshness), a cost
+per task, its trade-off against the top choice, and a connection. Measured
+scores are ranked on the lower end of their interval. `GET /v1/capabilities`
+(MCP: `list_capabilities`) lists what can be asked for. It holds only
+capabilities with evidence behind them, so knowledge domains are refused
+until they are evaluated.
+
 ### What a recommendation promises
 
 Limits you can set in `constraints`: `max_cost_per_1k_tasks_usd`,

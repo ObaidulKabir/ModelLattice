@@ -294,21 +294,36 @@ def _policy_sort_key(policy: str):
     return None  # handled specially in build_recommendation
 
 
-def build_recommendation(
+@dataclasses.dataclass
+class Screened:
+    """An offering that passed every hard constraint, with the facts the
+    check used."""
+
+    offering: Offering
+    provider_name: str
+    model_name: str
+    cost_per_1k: float | None
+    pricing_age_hours: float | None
+    measurements: list[Measurement]  # every offering-level row on file, all attributes
+    p95_latency_ms: float | None
+    context_tokens: float | None
+    unverified: list[str]
+    free: bool
+
+
+def screen_offerings(
     db: Session,
-    task_profile: str,
-    policy: str,
     constraints: Constraints,
-    exclude_offering_ids: set[uuid.UUID] | None = None,
-    dimensions: list[DimensionWeight] | None = None,
-    mode: str = "relative",
+    workload: Workload | None,
     include_free_variants: bool = False,
-    workload: Workload | None = None,
-) -> RecommendResult:
+    exclude_offering_ids: set[uuid.UUID] | None = None,
+    task_profile: str | None = None,
+) -> tuple[list[Screened], list[Exclusion]]:
+    """The hard-constraint step shared by /v1/recommend and /v1/select, so
+    both refuse and flag exactly the same things."""
     exclude_offering_ids = exclude_offering_ids or set()
     assumed = workload or Workload()
     tokens = (assumed.avg_input_tokens, assumed.avg_output_tokens)
-    evaluated_models = same_model_evaluations(db, task_profile)
 
     offerings = (
         db.execute(
@@ -321,29 +336,21 @@ def build_recommendation(
         .scalars()
         .all()
     )
-
-    all_measurements = db.execute(
-        select(Measurement).where(Measurement.subject_type == SubjectType.OFFERING.value)
-    ).scalars().all()
     measurements_by_offering: dict[uuid.UUID, list[Measurement]] = {}
-    for m in all_measurements:
+    for m in db.execute(select(Measurement).where(Measurement.subject_type == SubjectType.OFFERING.value)).scalars():
         measurements_by_offering.setdefault(m.subject_id, []).append(m)
 
-    candidates: list[Candidate] = []
+    screened: list[Screened] = []
     excluded: list[Exclusion] = []
-
     for offering in offerings:
         if offering.id in exclude_offering_ids:
             continue
-
         provider_name = offering.provider.name
         model_name = offering.model.canonical_name
-
         cost_per_1k, pricing_age_hours = estimate_cost_per_1k_tasks(db, offering.id, *tokens)
 
         o_measurements = measurements_by_offering.get(offering.id, [])
-        latency_m = _latest_measurement(o_measurements, "p95_latency_ms", task_profile)
-        p95_latency_ms = numeric_value(latency_m)
+        p95_latency_ms = numeric_value(_latest_measurement(o_measurements, "p95_latency_ms", task_profile))
         context_m = _latest_measurement(o_measurements, "max_context_tokens", None)
         context_tokens = numeric_value(context_m) if context_m else (offering.limits or {}).get("max_context_tokens")
 
@@ -354,10 +361,38 @@ def build_recommendation(
         if reason is None and not include_free_variants and free:
             reason = "free variant: priced at $0 (usually rate-limited), which skews cost ranking (set include_free_variants=true to include)"
         if reason:
-            excluded.append(
-                Exclusion(offering=offering, provider_name=provider_name, model_name=model_name, reason=reason)
-            )
+            excluded.append(Exclusion(offering=offering, provider_name=provider_name, model_name=model_name, reason=reason))
             continue
+        screened.append(Screened(
+            offering, provider_name, model_name, cost_per_1k, pricing_age_hours, o_measurements,
+            p95_latency_ms, context_tokens, unverified, free,
+        ))
+    return screened, excluded
+
+
+def build_recommendation(
+    db: Session,
+    task_profile: str,
+    policy: str,
+    constraints: Constraints,
+    exclude_offering_ids: set[uuid.UUID] | None = None,
+    dimensions: list[DimensionWeight] | None = None,
+    mode: str = "relative",
+    include_free_variants: bool = False,
+    workload: Workload | None = None,
+) -> RecommendResult:
+    assumed = workload or Workload()
+    tokens = (assumed.avg_input_tokens, assumed.avg_output_tokens)
+    evaluated_models = same_model_evaluations(db, task_profile)
+    screened, excluded = screen_offerings(
+        db, constraints, workload, include_free_variants, exclude_offering_ids, task_profile,
+    )
+    candidates: list[Candidate] = []
+
+    for s in screened:
+        offering, provider_name, model_name = s.offering, s.provider_name, s.model_name
+        cost_per_1k, pricing_age_hours, unverified, free = s.cost_per_1k, s.pricing_age_hours, s.unverified, s.free
+        o_measurements = s.measurements
 
         q = quality_fields(_latest_measurement(o_measurements, "task_quality_score", task_profile))
         evidence: list[str] = []
