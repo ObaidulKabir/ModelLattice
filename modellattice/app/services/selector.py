@@ -28,6 +28,7 @@ from app.attribute_registry import RANKABLE_DIMENSIONS
 from app.capabilities import (
     CAPABILITY_BY_ID,
     CAPABILITY_LIST_VERSION,
+    DOMAIN_BY_ID,
     ORIGIN_OF_EVIDENCE_TYPE,
     Capability,
     Origin,
@@ -233,6 +234,14 @@ def _on_model(cap: Capability) -> bool:
     return dim is not None and dim.subject_type == SubjectType.MODEL.value
 
 
+def _third_party_evidence(cap: Capability, row: Measurement | None) -> str:
+    """What the score is; for a benchmark run, which run it came from."""
+    ctx = (row.context or {}) if row is not None else {}
+    if ctx.get("benchmark") and ctx.get("epoch_model_version"):
+        return f"{ctx['benchmark']}, best of the settings tested: run {ctx['epoch_model_version']}"
+    return cap.attribute_key
+
+
 def _usable(row: Measurement | None) -> bool:
     raw = (row.value or {}).get("raw") if row is not None else None
     return row is not None and row.status == MeasurementStatus.SUPPORTED.value and isinstance(raw, (int, float))
@@ -240,7 +249,7 @@ def _usable(row: Measurement | None) -> bool:
 
 def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = None) -> dict:
     now = now or dt.datetime.now(dt.timezone.utc)
-    requested = [CAPABILITY_BY_ID[c] for c in req.requirements.capabilities]
+    requested = [CAPABILITY_BY_ID[c] for c in req.requirements.capabilities] + [DOMAIN_BY_ID[d] for d in req.requirements.domains]
     required = [c for c in requested if c.kind == "required"]
     graded = [c for c in requested if c.kind == "graded"]
     versions = _profile_versions(db, graded)
@@ -293,7 +302,7 @@ def select_offerings(db: Session, req: SelectRequest, now: dt.datetime | None = 
                 ci_low=ci_low, ci_high=ci_high,
                 ranked_on=(ci_low if ci_low is not None else float(raw["raw"])) if usable else None,
                 sample_size=row.sample_size if usable else None, maturity=row.maturity if usable else None,
-                evidence=f"ModelLattice evaluation {profile}" if profile else cap.attribute_key,
+                evidence=f"ModelLattice evaluation {profile}" if profile else _third_party_evidence(cap, row),
                 origin=cap.origin.value,
                 observed_at=row.observed_at if row else None,
                 last_verified_at=(row.last_verified_at or row.observed_at) if row else None,

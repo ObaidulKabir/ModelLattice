@@ -46,6 +46,7 @@ def _fact(m: Measurement, sources: dict) -> dict:
         task_profile=(m.context or {}).get("task_profile"), ci=value.get("ci") if usable else None,
         sample_size=m.sample_size, maturity=m.maturity, missing_reason=m.missing_reason,
         observed_at=m.observed_at, last_verified_at=m.last_verified_at or m.observed_at, source=sources.get(m.evidence_id),
+        benchmark_run=(m.context or None) if (m.context or {}).get("benchmark") else None,
     )
 
 

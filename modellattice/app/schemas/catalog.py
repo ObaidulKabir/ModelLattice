@@ -71,6 +71,9 @@ class FactOut(BaseModel):
     observed_at: dt.datetime | None = None
     last_verified_at: dt.datetime | None = None
     source: SourceOut | None = None
+    # For a third-party benchmark score: which run it came from (benchmark,
+    # the source's model id and setting, standard error, run id).
+    benchmark_run: dict | None = None
 
 
 class OfferingRefOut(BaseModel):

@@ -23,6 +23,7 @@ def select(req: SelectRequest, db: Session = Depends(get_db)):
 
 @router.get("/capabilities")
 def capabilities():
-    """The capability list: what `requirements.capabilities` accepts, the
-    evidence behind each, and the origins evidence can have."""
+    """The capability list: what `requirements.capabilities` and
+    `requirements.domains` accept, the evidence behind each, and the origins
+    evidence can have."""
     return capability_list()

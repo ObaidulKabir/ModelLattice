@@ -538,7 +538,9 @@ def get_evidence(evidence_id: str) -> dict:
 def list_capabilities() -> dict:
     """The capability list for select_models: the capability ids it accepts,
     whether each is a yes/no requirement or a graded score, and the evidence
-    behind each. Knowledge domains have no evidence yet."""
+    behind each; and the knowledge domains (mathematics, science, law,
+    medicine, ...) it accepts in `domains`, each with the published score it
+    ranks on."""
     return capability_list()
 
 
@@ -575,7 +577,10 @@ def select_models(
     """Choose a model and provider for a job (selection contract v1, the same
     as POST /v1/select). Describe what you will send (`input_modalities`,
     'file' for documents such as PDF), what you need back, the `capabilities`
-    you need (ids from list_capabilities), your typical task size (tokens,
+    you need (ids from list_capabilities), any knowledge `domains` (also from
+    list_capabilities; ranked on a published score at the model's best
+    setting, never proof of fitness for clinical or legal decisions), your
+    typical task size (tokens,
     plus reasoning, cached share, audio, requests and web searches per task
     when they apply) and your limits. Returns ranked candidates, each with
     the evidence for every requested capability (origin, source, dates,

@@ -44,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from app.connectors.base import RawEndpoint, RawOffering
+from app.connectors.base import DOMAIN_INDEX_KEYS, RawEndpoint, RawOffering
 from app.connectors.developer_map import resolve_developer_name
 from app.models.types import PriceType
 from app.services.variants import is_batch_slug
@@ -241,6 +241,7 @@ def fetch_raw(timeout: float = 20.0, with_endpoints: bool = True) -> tuple[list[
                 intelligence_index=aa.get("intelligence_index"),
                 coding_index=aa.get("coding_index"),
                 agentic_index=aa.get("agentic_index"),
+                domain_indexes={k: float(aa[k]) for k in DOMAIN_INDEX_KEYS if isinstance(aa.get(k), (int, float))},
                 output_modalities=output_modalities or None,
                 extra_prices=extra_prices,
                 price_tiers=price_tiers,

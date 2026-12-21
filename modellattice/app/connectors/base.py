@@ -78,6 +78,9 @@ class RawOffering:
     intelligence_index: float | None = None  # third-party, D03
     coding_index: float | None = None  # third-party, D04
     agentic_index: float | None = None  # third-party, D06
+    # Artificial Analysis's domain indexes (legal_index, ...), by attribute
+    # key; stored like the three above. None = not read by this connector.
+    domain_indexes: dict[str, float] | None = None
     # What the model can PRODUCE (OpenRouter architecture.output_modalities),
     # e.g. ['text'] or ['audio']. None = no signal. The eval runner needs text.
     output_modalities: list[str] | None = None
@@ -270,6 +273,7 @@ def _history(db: Session, subject_id: uuid.UUID, attribute_key: str, subject_typ
 def write_measurement_if_changed(
     db: Session, subject_id: uuid.UUID, attribute_key: str, value: object, status: str,
     evidence_id: uuid.UUID, now: dt.datetime, subject_type: str = SubjectType.OFFERING.value,
+    context: dict | None = None,
 ) -> bool:
     """Append-only, but not noisily so: a fresh row is only written when
     the value or status actually differs from the latest one on file.
@@ -285,7 +289,9 @@ def write_measurement_if_changed(
     `subject_type` defaults to Offering (every existing caller writes
     per-offering attributes); pass SubjectType.MODEL.value for an
     attribute that belongs to the canonical Model itself regardless of
-    which host serves it (e.g. parameter count - app/connectors/epoch_ai.py)."""
+    which host serves it (e.g. parameter count - app/connectors/epoch_ai.py).
+    `context` records how the value was obtained (e.g. which benchmark run);
+    a changed context is new information and gets a new row too."""
     history = _history(db, subject_id, attribute_key, subject_type)
     latest_by_source: dict[tuple, tuple[Measurement, EvidenceSource | None]] = {}
     for row, evidence in history:
@@ -303,7 +309,10 @@ def write_measurement_if_changed(
             f"{(row.value or {}).get('raw')} ({evidence.uri if evidence else 'source not recorded'})" for row, evidence in disagreeing
         )
 
-    unchanged = own is not None and own.status == status and (own.value or {}).get("raw") == value
+    unchanged = (
+        own is not None and own.status == status and (own.value or {}).get("raw") == value
+        and (context is None or (own.context or {}) == context)
+    )
     # Readers take the newest row. If that is another source's withdrawal, this
     # still-valid value needs a newer row to be seen.
     hidden = bool(history) and history[0][0] is not own and history[0][0].status == MeasurementStatus.UNKNOWN.value
@@ -313,7 +322,7 @@ def write_measurement_if_changed(
     db.add(
         Measurement(
             subject_type=subject_type, subject_id=subject_id, attribute_key=attribute_key,
-            value={"raw": value}, status=status, missing_reason=reason, context={}, evidence_id=evidence_id,
+            value={"raw": value}, status=status, missing_reason=reason, context=context or {}, evidence_id=evidence_id,
             observed_at=now, last_verified_at=now,
         )
     )
@@ -334,18 +343,31 @@ def write_feature_measurement(
 # fields). They describe the model, whoever serves it, so they are stored on
 # the Model (migration b5d2f8a3c917 moved the older per-offering rows).
 _BENCHMARK_KEYS = ("intelligence_index", "coding_index", "agentic_index")
+DOMAIN_INDEX_KEYS = (
+    "engineering_index", "healthcare_and_medical_index", "legal_index",
+    "finance_and_accounting_index", "economics_index", "strategy_and_ops_index",
+)
+_ALL_INDEX_KEYS = _BENCHMARK_KEYS + DOMAIN_INDEX_KEYS
 
 
-def _published_benchmarks(db: Session, source_uri: str | None) -> set[tuple[uuid.UUID, str]]:
-    """(model, score) pairs whose newest row from this catalog still holds a
-    value, so that a score the catalog has stopped publishing can be
-    withdrawn."""
+def _index_values(raw: RawOffering) -> dict[str, float]:
+    values = {key: getattr(raw, key) for key in _BENCHMARK_KEYS}
+    values.update({key: raw.domain_indexes.get(key) for key in DOMAIN_INDEX_KEYS} if raw.domain_indexes else {})
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def published_model_scores(
+    db: Session, source_uri: str | None, keys: Sequence[str] = _ALL_INDEX_KEYS,
+) -> set[tuple[uuid.UUID, str]]:
+    """(model, score) pairs whose newest row from this third-party source
+    still holds a value, so that a score the source has stopped publishing
+    can be withdrawn."""
     newest: dict[tuple[uuid.UUID, str], str] = {}
     for subject_id, key, status in db.execute(
         select(Measurement.subject_id, Measurement.attribute_key, Measurement.status)
         .join(EvidenceSource, EvidenceSource.id == Measurement.evidence_id)
         .where(
-            Measurement.subject_type == SubjectType.MODEL.value, Measurement.attribute_key.in_(_BENCHMARK_KEYS),
+            Measurement.subject_type == SubjectType.MODEL.value, Measurement.attribute_key.in_(keys),
             EvidenceSource.type == EvidenceType.THIRD_PARTY.value, EvidenceSource.uri == source_uri,
         )
         .order_by(Measurement.observed_at.desc())
@@ -438,7 +460,7 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
     host_provider = _get_or_create_provider(db, host_provider_name, host_provider_type)
     db.flush()
     seen_offering_ids: set[uuid.UUID] = set()
-    published_benchmarks = _published_benchmarks(db, evidence.uri)
+    published_benchmarks = published_model_scores(db, evidence.uri)
     # Per model: its scores from every listing of it in this run (a model can
     # be listed more than once, e.g. with a :free copy).
     model_scores: dict[uuid.UUID, dict[str, float]] = {}
@@ -454,7 +476,10 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
             benchmark_evidence = EvidenceSource(
                 type=EvidenceType.THIRD_PARTY.value,
                 uri=evidence.uri,
-                method=f"{host_provider_name} catalog: bundled Artificial Analysis benchmark data",
+                method=(
+                    f"{host_provider_name} catalog: bundled Artificial Analysis benchmark indexes. "
+                    "Source: Artificial Analysis (artificialanalysis.ai) via OpenRouter (openrouter.ai/rankings)"
+                ),
                 collected_at=now,
             )
             db.add(benchmark_evidence)
@@ -520,9 +545,8 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
             )
 
         scores = model_scores.setdefault(model.id, {})
-        for attr_key in _BENCHMARK_KEYS:
-            if getattr(raw, attr_key) is not None:
-                scores.setdefault(attr_key, getattr(raw, attr_key))
+        for attr_key, value in _index_values(raw).items():
+            scores.setdefault(attr_key, value)
 
         if raw.endpoints is None:
             if raw.endpoints_source_uri:  # asked for but not read; a listing never asked about isn't counted
@@ -533,7 +557,7 @@ def ingest(db: Session, host_provider_name: str, host_provider_type: str, items:
         summary.measurements_written += written
 
     for model_id, scores in model_scores.items():
-        for attr_key in _BENCHMARK_KEYS:
+        for attr_key in _ALL_INDEX_KEYS:
             if attr_key in scores:
                 summary.measurements_written += write_measurement_if_changed(
                     db, model_id, attr_key, scores[attr_key], MeasurementStatus.SUPPORTED.value,

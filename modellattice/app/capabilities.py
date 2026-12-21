@@ -11,6 +11,11 @@ Two kinds:
 - `graded`: a score. Candidates are ranked on it; one without evidence is
   kept, shown as not evaluated, and ranked lower.
 
+Knowledge domains (DOMAINS) are graded capabilities asked for in
+`requirements.domains`. Each is backed by one published score of the model,
+at the best setting its source tested. A high score in a field is not
+evidence that a model is fit to make decisions in it (clinical, legal).
+
 Adding a capability is an additive change (CAPABILITY_LIST_VERSION goes up;
 existing requests keep working). Renaming or removing one is not.
 Specification: docs/specs/agent-selection-contract-v1.md.
@@ -20,7 +25,7 @@ import enum
 
 from app.models.types import EvidenceType
 
-CAPABILITY_LIST_VERSION = "1"
+CAPABILITY_LIST_VERSION = "2"  # 2: knowledge domains added
 
 
 class Origin(str, enum.Enum):
@@ -45,7 +50,7 @@ ORIGIN_OF_EVIDENCE_TYPE: dict[str, Origin] = {
 @dataclasses.dataclass(frozen=True)
 class Capability:
     id: str
-    group: str  # task | agentic | reasoning | language
+    group: str  # task | agentic | reasoning | language | domain
     kind: str  # required | graded
     label: str
     origin: Origin
@@ -112,9 +117,57 @@ CAPABILITIES: tuple[Capability, ...] = (
 
 CAPABILITY_BY_ID: dict[str, Capability] = {c.id: c for c in CAPABILITIES}
 
-# Knowledge domains (mathematics, medicine, law, ...) belong in the contract,
-# but no domain has evidence yet. Listing one would only ever say "unknown".
-DOMAINS: tuple[str, ...] = ()
+_AA_DOMAIN = (
+    "Artificial Analysis {index} Index, as listed by OpenRouter: benchmarks weighted by how often each skill "
+    "comes up in {work} ({parts}). The model's best result across the settings Artificial Analysis tested. "
+    "0-100, higher is better.{caveat} Source: Artificial Analysis (artificialanalysis.ai) via OpenRouter "
+    "(openrouter.ai/rankings)."
+)
+_EPOCH = (
+    " The model's best result across the settings Epoch AI tested; the evidence names the run. "
+    "Source: Epoch AI Benchmarking Hub (epoch.ai/benchmarks), CC BY 4.0."
+)
+
+
+def _aa(domain: str, label: str, index: str, work: str, parts: str, key: str, caveat: str = "") -> Capability:
+    note = _AA_DOMAIN.format(index=index, work=work, parts=parts, caveat=f" {caveat}" if caveat else "")
+    return Capability(domain, "domain", "graded", label, Origin.THIRD_PARTY_MEASURED, note, attribute_key=key)
+
+
+DOMAINS: tuple[Capability, ...] = (
+    Capability(
+        "mathematics", "domain", "graded", "Solves competition mathematics problems", Origin.THIRD_PARTY_MEASURED,
+        "OTIS Mock AIME 2024-2025, run by Epoch AI: competition problems with exact answers. "
+        "Share solved, 0-1. Many strong models solve nearly all of it, so it separates them little." + _EPOCH,
+        attribute_key="otis_mock_aime_score",
+    ),
+    Capability(
+        "science", "domain", "graded", "Answers graduate-level physics, chemistry and biology questions",
+        Origin.THIRD_PARTY_MEASURED,
+        "GPQA Diamond, run by Epoch AI: 198 multiple-choice questions written by experts, one score for the three "
+        "fields together. Share correct, 0-1; guessing scores 0.25." + _EPOCH,
+        attribute_key="gpqa_diamond_score",
+    ),
+    _aa("engineering", "Engineering work", "Engineering", "engineering work",
+        "engineering knowledge, science, reasoning, agentic coding, agentic knowledge work", "engineering_index"),
+    _aa("medicine", "Healthcare and medical work", "Healthcare & Medical", "clinical and medical work",
+        "medical knowledge, agentic knowledge work, long-context reasoning, tool use, avoiding made-up answers, reasoning",
+        "healthcare_and_medical_index", "Not evidence that a model is fit for clinical decisions."),
+    _aa("law", "Legal work", "Legal", "legal work",
+        "legal knowledge, agentic knowledge work, reasoning, avoiding made-up answers, long documents, tool use",
+        "legal_index", "Not evidence that a model is fit to give legal advice."),
+    _aa("finance", "Finance and accounting work", "Finance & Accounting", "finance and accounting work",
+        "agentic knowledge work, business knowledge, reasoning, avoiding made-up answers, tool use, long documents",
+        "finance_and_accounting_index"),
+    _aa("economics", "Economics work", "Economics", "economics work",
+        "economics knowledge, agentic knowledge work, reasoning, long-context reasoning", "economics_index"),
+    _aa("business_operations", "Operations, HR, marketing, sales and support work", "Strategy & Ops",
+        "operations, HR, marketing, sales and support work",
+        "tool use, agentic knowledge work, business knowledge, long documents, avoiding made-up answers",
+        "strategy_and_ops_index"),
+)
+
+DOMAIN_BY_ID: dict[str, Capability] = {d.id: d for d in DOMAINS}
 
 
 def capability_list() -> dict:
@@ -128,7 +181,14 @@ def capability_list() -> dict:
             }
             for c in CAPABILITIES
         ],
-        "domains": list(DOMAINS),
-        "domains_note": "No knowledge domain has evidence yet, so none can be requested.",
+        "domains": [
+            {"id": d.id, "kind": d.kind, "label": d.label, "origin": d.origin.value, "evidence": d.evidence_note}
+            for d in DOMAINS
+        ],
+        "domains_note": (
+            "Ask for these in requirements.domains: candidates are ranked on each one's score, and one without a "
+            "score is kept, shown as not evaluated. Physics, chemistry and biology share one score (science). "
+            "Computer science, the humanities and the social sciences have no published source yet."
+        ),
         "origins": [o.value for o in Origin],
     }

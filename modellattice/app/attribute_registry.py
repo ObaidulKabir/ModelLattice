@@ -31,6 +31,17 @@ ATTRIBUTE_DEFINITIONS = [
     dict(key="intelligence_index", dimension="D03", label="Relative reasoning/intelligence score (third-party: Artificial Analysis)", value_type="number"),
     # D04 Task Competencies
     dict(key="coding_index", dimension="D04", label="Relative coding competency score (third-party: Artificial Analysis)", value_type="number"),
+    # Knowledge domains (app/capabilities.py DOMAINS): Epoch AI's own
+    # benchmark runs (app/connectors/epoch_benchmarks.py) and Artificial
+    # Analysis's domain indexes, bundled in OpenRouter's catalog.
+    dict(key="otis_mock_aime_score", dimension="D04", label="Share of OTIS Mock AIME 2024-2025 maths problems solved, best setting (third-party: Epoch AI)", value_type="number", unit="fraction"),
+    dict(key="gpqa_diamond_score", dimension="D04", label="Share of GPQA Diamond science questions answered correctly, best setting (third-party: Epoch AI)", value_type="number", unit="fraction"),
+    dict(key="engineering_index", dimension="D04", label="Engineering work index, best setting (third-party: Artificial Analysis)", value_type="number"),
+    dict(key="healthcare_and_medical_index", dimension="D04", label="Healthcare and medical work index, best setting (third-party: Artificial Analysis)", value_type="number"),
+    dict(key="legal_index", dimension="D04", label="Legal work index, best setting (third-party: Artificial Analysis)", value_type="number"),
+    dict(key="finance_and_accounting_index", dimension="D04", label="Finance and accounting work index, best setting (third-party: Artificial Analysis)", value_type="number"),
+    dict(key="economics_index", dimension="D04", label="Economics work index, best setting (third-party: Artificial Analysis)", value_type="number"),
+    dict(key="strategy_and_ops_index", dimension="D04", label="Strategy and operations work index, best setting (third-party: Artificial Analysis)", value_type="number"),
     # D06 Interaction & Agency
     dict(key="supports_tool_calling", dimension="D06", label="Supports function/tool calling", value_type="bool"),
     dict(key="supports_json_schema_output", dimension="D06", label="Supports constrained JSON schema output", value_type="bool"),
@@ -81,6 +92,15 @@ RANKABLE_DIMENSIONS: dict[str, RankableDimension] = {
     "coding_index": RankableDimension("coding_index", SubjectType.MODEL.value, True, "Coding index"),
     "agentic_index": RankableDimension("agentic_index", SubjectType.MODEL.value, True, "Agentic index"),
     "task_quality_score": RankableDimension("task_quality_score", SubjectType.OFFERING.value, True, "Task quality score"),
+    # Knowledge domains, stored on the Model like the indexes above.
+    "otis_mock_aime_score": RankableDimension("otis_mock_aime_score", SubjectType.MODEL.value, True, "Mathematics: OTIS Mock AIME"),
+    "gpqa_diamond_score": RankableDimension("gpqa_diamond_score", SubjectType.MODEL.value, True, "Science: GPQA Diamond"),
+    "engineering_index": RankableDimension("engineering_index", SubjectType.MODEL.value, True, "Engineering index"),
+    "healthcare_and_medical_index": RankableDimension("healthcare_and_medical_index", SubjectType.MODEL.value, True, "Healthcare and medical index"),
+    "legal_index": RankableDimension("legal_index", SubjectType.MODEL.value, True, "Legal index"),
+    "finance_and_accounting_index": RankableDimension("finance_and_accounting_index", SubjectType.MODEL.value, True, "Finance and accounting index"),
+    "economics_index": RankableDimension("economics_index", SubjectType.MODEL.value, True, "Economics index"),
+    "strategy_and_ops_index": RankableDimension("strategy_and_ops_index", SubjectType.MODEL.value, True, "Strategy and ops index"),
     # The only lower-is-better dimension - app/services/ranking.py must flip
     # the normalization direction for this one, never assume "higher wins".
     "p95_latency_ms": RankableDimension("p95_latency_ms", SubjectType.OFFERING.value, False, "P95 latency", "ms"),

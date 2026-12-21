@@ -192,6 +192,16 @@ app/connectors/
                     Offering, unchanged for every other caller) rather
                     than duplicating the append-only/idempotent-rewrite
                     logic for Model-level attributes.
+  epoch_benchmarks.py  Epoch AI's Benchmarking Hub archive
+                    (epoch.ai/data/benchmark_data.zip, CC BY 4.0): Epoch's
+                    own runs of GPQA Diamond and OTIS Mock AIME 2024-2025,
+                    stored on the Model as the `science` and `mathematics`
+                    domain scores. A run attaches only by exact id (setting
+                    suffix removed; a snapshot date too when Epoch ran one
+                    dated snapshot), with matching developers. The best
+                    setting is kept and named in the measurement's context.
+                    A missing file or column fails the run rather than
+                    withdrawing scores that are still published.
 app/relationships/infer.py  UMRG v0 relationship inference: naming-
   convention tiers (Pro/Mini/Nano/Lite suffix, Anthropic's Haiku/Sonnet/
   Opus line), version lineage (same family name with a trailing bare
@@ -1064,8 +1074,16 @@ for every requested capability (origin, source, dates, freshness), a cost
 per task, its trade-off against the top choice, and a connection. Measured
 scores are ranked on the lower end of their interval. `GET /v1/capabilities`
 (MCP: `list_capabilities`) lists what can be asked for. It holds only
-capabilities with evidence behind them, so knowledge domains are refused
-until they are evaluated.
+capabilities with evidence behind them.
+
+Knowledge domains go in `requirements.domains`: `mathematics`, `science`
+(physics, chemistry and biology as one score), `engineering`, `medicine`,
+`law`, `finance`, `economics` and `business_operations`. Each ranks on one
+published score of the model, at the best setting its source tested:
+Epoch AI's own runs of OTIS Mock AIME and GPQA Diamond
+(`app/connectors/epoch_benchmarks.py`), and Artificial Analysis's domain
+indexes from OpenRouter's catalog. A high score in a field is not evidence
+that a model is fit to make decisions in it.
 
 ### What a recommendation promises
 

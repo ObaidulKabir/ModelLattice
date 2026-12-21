@@ -24,6 +24,7 @@ from app.connectors import (
     anthropic_governance,
     anthropic_pricing,
     epoch_ai,
+    epoch_benchmarks,
     google_deployment,
     google_pricing,
     openai_governance,
@@ -101,6 +102,16 @@ CONNECTORS = {
         "evidence_type": EvidenceType.THIRD_PARTY.value,
         "method": "epoch_ai connector: Epoch AI's \"Notable AI models\" dataset (independent research org, not a provider)",
         "ingest": epoch_ai.ingest_epoch_ai,
+    },
+    # After openrouter and the pricing readers: it only attaches scores to
+    # models already in the catalog.
+    "epoch_benchmarks": {
+        "fetch": epoch_benchmarks.fetch_raw,
+        "url": epoch_benchmarks.DATASET_URL,
+        "host_provider_name": "Epoch AI",
+        "evidence_type": EvidenceType.THIRD_PARTY.value,
+        "method": "epoch_benchmarks connector: Epoch AI Benchmarking Hub, runs by Epoch AI (CC BY 4.0, credit Epoch AI)",
+        "ingest": epoch_benchmarks.ingest_epoch_benchmarks,
     },
 }
 

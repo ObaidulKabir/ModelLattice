@@ -41,7 +41,7 @@ with the evidence, cost, trade-offs and connection for each choice.
 | `requirements.input_modalities` | Every type you will send: `text`, `image`, `audio`, `video`, `file` (documents such as PDF). |
 | `requirements.output_modalities` | Every type the model must produce: `text`, `image`, `audio`, `video`. |
 | `requirements.capabilities` | Ids from the capability list below. |
-| `requirements.domains` | Knowledge domains. None has evidence yet, so any value is refused. |
+| `requirements.domains` | Knowledge domains from the capability list. Each is graded like a capability: candidates are ranked on its score, and one without a score is kept and shown as not evaluated. |
 | `constraints.max_cost_per_task_usd` | Highest acceptable cost of one task of the stated size. |
 | `constraints.max_p95_latency_ms` | Highest acceptable p95 latency, as ModelLattice measured it on its own evaluation calls. |
 | `constraints.min_context_tokens` | Smallest acceptable context window. |
@@ -61,7 +61,7 @@ with the evidence, cost, trade-offs and connection for each choice.
 | `include_free_variants` | Include $0 listings, which are usually rate-limited. Off by default. |
 | `limit` | How many candidates to return, 1 to 50 (default 10). |
 
-## Capability list, version 1
+## Capability list, version 2
 
 Each capability is a separate label. A request can combine several, and each
 is checked or scored on its own evidence.
@@ -85,9 +85,42 @@ is checked or scored on its own evidence.
 Not listed, on purpose:
 
 - **Coding and agentic indexes:** their source stopped publishing them.
-- **Knowledge domains:** no evaluation exists yet.
+- **Computer science, the humanities and the social sciences:** no published
+  source scores them yet. `code_editing` covers one part of computer science.
 - **Vision, audio and so on:** what a model accepts or produces is a modality,
   not a capability.
+
+### Knowledge domains
+
+Asked for in `requirements.domains`. Each is a graded score of the model,
+published by a third party, and is the model's best result across the
+settings its source tested: at its default setting it may score lower. A
+high score in a field is not evidence that a model is fit to make
+decisions in it.
+
+| Id | Evidence | Scale |
+|---|---|---|
+| `mathematics` | OTIS Mock AIME 2024-2025, run by Epoch AI: competition problems with exact answers. Many strong models solve nearly all of it, so it separates them little. The evidence names the run and its setting. | share solved, 0-1 |
+| `science` | GPQA Diamond, run by Epoch AI: 198 expert-written questions in physics, chemistry and biology, one score for the three. Guessing scores 0.25. | share correct, 0-1 |
+| `engineering` | Artificial Analysis Engineering Index | 0-100 |
+| `medicine` | Artificial Analysis Healthcare & Medical Index | 0-100 |
+| `law` | Artificial Analysis Legal Index | 0-100 |
+| `finance` | Artificial Analysis Finance & Accounting Index | 0-100 |
+| `economics` | Artificial Analysis Economics Index | 0-100 |
+| `business_operations` | Artificial Analysis Strategy & Ops Index: operations, HR, marketing, sales and support | 0-100 |
+
+Each Artificial Analysis index weights benchmarks by how often a skill comes
+up in that field's work: knowledge of the field, agentic work, reasoning,
+long documents, tool use and avoiding made-up answers. They come with
+OpenRouter's catalog. Credit: Artificial Analysis (artificialanalysis.ai)
+via OpenRouter (openrouter.ai/rankings); Epoch AI (epoch.ai/benchmarks),
+CC BY 4.0.
+
+Epoch AI's runs attach to a model only by exact id, ignoring case and
+punctuation, once the setting suffix is removed. A trailing snapshot date may
+also be removed, but only when Epoch ran one dated snapshot of that model.
+The developer must match too. Self-hosted, quantized or third-party-hosted
+runs don't attach.
 
 ### Origins
 
@@ -259,12 +292,17 @@ with `GET /v1/evidence/{id}`.
   costed at $0, and a long prompt is costed at the long-context price.
   `max_cost_per_task_usd` is now unverified when the request needs media
   the cost leaves out.
+- **2026-12-21, domains.** Knowledge domains, all additive:
+  `requirements.domains` now accepts the eight domains above (before, every
+  value was refused), the capability list gained `domains` entries, and
+  `capability_list_version` is 2.
 
 ## Not in version 1
 
 These come in the next steps of the plan:
 
-- domain evaluations;
+- ModelLattice's own domain evaluations. Domains rank on published scores
+  until then;
 - costs of image, video and file inputs and image or video outputs;
 - live connection health. Uptime is the host's daily figure, read every 6
   hours, and latency comes from ModelLattice's evaluation calls only.

@@ -87,7 +87,7 @@ def _ids(out):
 @pytest.mark.parametrize("body, named", [
     ({"requirements": {"capabilities": ["vision"]}}, "input_modalities"),
     ({"requirements": {"capabilities": ["reasoning"]}}, "general_reasoning"),
-    ({"requirements": {"domains": ["medicine"]}}, "no knowledge-domain evaluations"),
+    ({"requirements": {"domains": ["astrology"]}}, "unknown domain astrology; valid: mathematics, science"),
     ({"constraints": {"data_residency": ["eu"]}}, "EU"),
     ({"constraints": {"maximum_cost_per_task": 0.1}}, "maximum_cost_per_task"),
     ({"preferences": {"quality": "high"}}, "quality"),
@@ -104,7 +104,7 @@ def test_anything_not_understood_is_refused_by_name(client, db_session, body, na
 
 def test_the_capability_list_names_its_evidence(client):
     out = client.get("/v1/capabilities").json()
-    assert out["capability_list_version"] == "1" and out["domains"] == []
+    assert out["capability_list_version"] == "2" and "law" in [d["id"] for d in out["domains"]]
     by_id = {c["id"]: c for c in out["capabilities"]}
     assert by_id["tool_calling"]["kind"] == "required" and by_id["tool_calling"]["origin"] == "provider_declared"
     assert by_id["code_editing"]["kind"] == "graded" and by_id["code_editing"]["origin"] == "modellattice_measured"
@@ -331,8 +331,8 @@ def test_mcp_select_models_matches_rest(mcp_session, db_session):
     out = select_models(capabilities=["information_extraction"], avg_input_tokens=2000)
     assert out["candidates"][0]["offering"]["id"] == str(a.id)
     assert out["cost_assumptions"]["avg_input_tokens"] == 2000
-    assert list_capabilities()["capability_list_version"] == "1"
-    for bad in ({"capabilities": ["vision"]}, {"domains": ["law"]}, {"data_residency": ["eu"]}, {"quality_weight": 0, "cost_weight": 0}):
+    assert list_capabilities()["capability_list_version"] == "2"
+    for bad in ({"capabilities": ["vision"]}, {"domains": ["astrology"]}, {"data_residency": ["eu"]}, {"quality_weight": 0, "cost_weight": 0}):
         assert list(select_models(**bad)) == ["error"], bad
 
 
