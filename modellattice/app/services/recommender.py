@@ -23,7 +23,11 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.connection_registry import REGIONAL_SERVICES, connection_for
+from app.connection_registry import (
+    OWN_API_HOST_ON_OPENROUTER,
+    REGIONAL_SERVICES,
+    connection_for,
+)
 from app.models.catalog import Deployment, Offering
 from app.models.measurement import Measurement
 from app.models.types import (
@@ -420,6 +424,9 @@ class Screened:
     pricing_evidence_id: uuid.UUID | None = None
     latency_measurement: Measurement | None = None  # the row p95_latency_ms came from
     cost: CostEstimate | None = None  # how cost_per_1k was reached
+    # Features confirmed not on the offering itself but by OpenRouter's
+    # listing of the provider's own API for this model (own_api_features).
+    feature_sources: dict[str, Deployment] = dataclasses.field(default_factory=dict)
 
     @property
     def routes(self) -> list[str]:
@@ -500,6 +507,11 @@ def screen_offerings(
         target = measurements_by_offering if m.subject_type == SubjectType.OFFERING.value else measurements_by_model
         target.setdefault(m.subject_id, []).append(m)
     routable = {o.id: routable_endpoints(o) for o in offerings}
+    endpoints_by_host: dict[tuple[uuid.UUID, str], list[Deployment]] = {}
+    for o in offerings:
+        for d in routable[o.id]:
+            if d.host_name:
+                endpoints_by_host.setdefault((o.model_id, d.host_name), []).append(d)
     books_by_endpoint = endpoint_price_books(db, [d.id for ds in routable.values() for d in ds])
 
     screened: list[Screened] = []
@@ -521,6 +533,7 @@ def screen_offerings(
         context_tokens = numeric_value(context_m) if context_m else (offering.limits or {}).get("max_context_tokens")
 
         options: list[EndpointOption] = []
+        feature_sources: dict[str, Deployment] = {}
         if routable[offering.id]:
             # Each endpoint is checked on its own price, context and features;
             # the offering qualifies through the ones that pass.
@@ -549,9 +562,13 @@ def screen_offerings(
             else:
                 reason, unverified = _endpoint_exclusion(reasons), []
         else:
+            own = offering.api_features or {}
+            borrowed = {k: v for k, v in own_api_features(offering, endpoints_by_host).items() if k not in own}
             reason, unverified = _check_hard_constraints(
-                offering, constraints, workload, cost_per_1k, p95_latency_ms, context_tokens
+                offering, constraints, workload, cost_per_1k, p95_latency_ms, context_tokens,
+                features={**{k: value for k, (value, _) in borrowed.items()}, **own},
             )
+            feature_sources = {k: d for k, (_, d) in borrowed.items()}
             listed = [d for d in offering.deployments if d.is_endpoint]
             if listed and reason is None:
                 # Its endpoints are known and none can take a request now:
@@ -568,7 +585,7 @@ def screen_offerings(
             p95_latency_ms, context_tokens, unverified, free,
             model_measurements=measurements_by_model.get(offering.model_id, []), endpoints=options,
             pricing_evidence_id=pricing_evidence_id, latency_measurement=latency_m if p95_latency_ms is not None else None,
-            cost=cost,
+            cost=cost, feature_sources=feature_sources,
         ))
     return screened, excluded
 
@@ -591,6 +608,31 @@ def cost_notes(cost: CostEstimate | None, constraints: Constraints, workload: Wo
     if left_out := uncosted_modalities(constraints.input_modalities, constraints.output_modalities, workload or Workload()):
         notes.append(f"cost leaves out {', '.join(left_out)}: how many tokens they take isn't published per model")
     return notes
+
+
+def own_api_features(
+    offering: Offering, endpoints: dict[tuple[uuid.UUID, str], list[Deployment]],
+) -> dict[str, tuple[object, Deployment]]:
+    """What a provider's own API supports for this model, as OpenRouter lists
+    that API among the model's endpoints (OWN_API_HOST_ON_OPENROUTER): the
+    evidence for a direct offering, which has no endpoint list of its own.
+    Only features every such endpoint agrees on; feature -> (value, endpoint)."""
+    host = OWN_API_HOST_ON_OPENROUTER.get(offering.provider.name)
+    listed = endpoints.get((offering.model_id, host), []) if host else []
+    out: dict[str, tuple[object, Deployment]] = {}
+    for feature in sorted({key for d in listed for key in (d.features or {})}):
+        values = [(d.features or {}).get(feature) for d in listed]
+        if None not in values and len(set(values)) == 1:
+            out[feature] = (values[0], listed[0])
+    return out
+
+
+def own_api_note(feature_sources: dict[str, Deployment], required: list[str]) -> str | None:
+    used = [f for f in required if f in feature_sources]
+    if not used:
+        return None
+    d = feature_sources[used[0]]
+    return f"{', '.join(used)}: as OpenRouter lists {d.host_name}'s own API for this model (endpoint {d.route})"
 
 
 def latency_note(m: Measurement) -> str:
@@ -649,6 +691,8 @@ def build_recommendation(
 
         if s.endpoints:
             why.append(endpoint_note(s.endpoints))
+        if note := own_api_note(s.feature_sources, constraints.requires):
+            why.append(note)
         if s.latency_measurement is not None:
             why.append(latency_note(s.latency_measurement))
         why += cost_notes(s.cost, constraints, workload)
@@ -732,6 +776,10 @@ def build_recommendation(
 
     known = [c for c in candidates if c.cost_per_1k_tasks_usd is not None and c.quality_score is not None]
     unknown = [c for c in candidates if c not in known]
+    if (missing_key := _policy_sort_key(policy)) is not None:
+        # Still after every candidate with both cost and quality, but in the
+        # policy's own order (cheapest / best first), missing values last.
+        unknown.sort(key=missing_key)
     ranked_known = _pareto_rank(known)
 
     if policy == "balanced" and ranked_known:
