@@ -20,7 +20,10 @@ from app.connection_registry import connection_for
 from app.db import SessionLocal
 from app.models.decision import RecommendationLog
 from app.models.feedback import FeedbackEvent
+from app.capabilities import capability_list
 from app.schemas.recommend import Feature, InputModality, OutputModality, PolicyName, RecommendRequest, Workload
+from app.schemas.select import SelectRequest
+from app.services.selector import run_selection
 from app.services.cost import estimate_cost_per_1k_tasks
 from app.services.ranking import COST_KEY, DimensionWeight, RankingError, rank_offerings, rank_sort_key, resolve_dimension, validate_mode
 from app.services.recommender import build_recommendation, evaluate_offerings
@@ -446,6 +449,72 @@ def check_regression(
             "insufficient_data": result.insufficient_data,
             "reasons": result.reasons,
         }
+    finally:
+        db.close()
+
+
+@mcp.tool()
+def list_capabilities() -> dict:
+    """The capability list for select_models: the capability ids it accepts,
+    whether each is a yes/no requirement or a graded score, and the evidence
+    behind each. Knowledge domains have no evidence yet."""
+    return capability_list()
+
+
+@mcp.tool()
+def select_models(
+    task: str | None = None,
+    input_modalities: list[InputModality] | None = None,
+    output_modalities: list[OutputModality] | None = None,
+    capabilities: list[str] | None = None,
+    domains: list[str] | None = None,
+    max_cost_per_task_usd: float | None = None,
+    max_p95_latency_ms: int | None = None,
+    min_context_tokens: int | None = None,
+    data_residency: list[str] | None = None,
+    no_training_on_inputs: bool = False,
+    excluded_providers: list[str] | None = None,
+    require_capability_evidence: bool = False,
+    avg_input_tokens: int = 500,
+    avg_output_tokens: int = 300,
+    quality_weight: float = 1.0,
+    cost_weight: float = 1.0,
+    latency_weight: float = 0.0,
+    include_free_variants: bool = False,
+    limit: int = 10,
+) -> dict:
+    """Choose a model and provider for a job (selection contract v1, the same
+    as POST /v1/select). Describe what you will send (`input_modalities`,
+    'file' for documents such as PDF), what you need back, the `capabilities`
+    you need (ids from list_capabilities), your typical task size and your
+    limits. Returns ranked candidates, each with the evidence for every
+    requested capability (origin, source, dates, freshness), cost per task,
+    trade-offs and a `connection` to call the provider directly with your own
+    key. A limit with no evidence to check it is listed in
+    `unverified_constraints`: treat it as unknown, not as met. Anything this
+    tool doesn't understand is an error, never ignored."""
+    try:
+        req = SelectRequest(
+            task=task,
+            requirements={
+                "input_modalities": input_modalities or [], "output_modalities": output_modalities or [],
+                "capabilities": capabilities or [], "domains": domains or [],
+            },
+            constraints={
+                "max_cost_per_task_usd": max_cost_per_task_usd, "max_p95_latency_ms": max_p95_latency_ms,
+                "min_context_tokens": min_context_tokens, "data_residency": data_residency,
+                "no_training_on_inputs": no_training_on_inputs, "excluded_providers": excluded_providers or [],
+                "require_capability_evidence": require_capability_evidence,
+            },
+            workload={"avg_input_tokens": avg_input_tokens, "avg_output_tokens": avg_output_tokens},
+            preferences={"quality": quality_weight, "cost": cost_weight, "latency": latency_weight},
+            include_free_variants=include_free_variants, limit=limit,
+        )
+    except ValidationError as e:
+        return {"error": "; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors())}
+    db = SessionLocal()
+    try:
+        return run_selection(db, req, channel="mcp").model_dump(mode="json")
     finally:
         db.close()
 

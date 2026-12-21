@@ -7,7 +7,7 @@ service without changing the external contracts in app/schemas.
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
-from app.api import admin, catalog, dashboard, feedback, recommend
+from app.api import admin, catalog, dashboard, feedback, recommend, select
 from app.config import get_settings
 from app.version import get_build_version
 
@@ -23,6 +23,7 @@ app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
 app.include_router(catalog.router)
 app.include_router(recommend.router)
+app.include_router(select.router)
 app.include_router(feedback.router)
 app.include_router(dashboard.router)
 app.include_router(admin.router)  # 404 everywhere unless ADMIN_PASSWORD is set
